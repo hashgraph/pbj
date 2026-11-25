@@ -11,6 +11,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 
 /**
@@ -27,6 +28,11 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
     private long limit = Long.MAX_VALUE;
     /** The maximum capacity. Normally this is unbounded ({@link Long#MAX_VALUE})*/
     private final long capacity;
+    /**
+     * Holds the bytes of one int or long, so they go to the stream in one write instead of one write per byte.
+     * Created on first use, so a wrapper that never writes an int or long doesn't allocate it.
+     */
+    private ByteBuffer numberBuffer;
 
     /**
      * Creates a {@code WritableStreamingData} built on top of the specified underlying output stream.
@@ -245,6 +251,74 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
         position += src.writeTo(out, offset, length);
     }
 
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeInt(final int value) {
+        writeIntBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeInt(final int value, @NonNull final ByteOrder byteOrder) {
+        writeIntBytes(value, byteOrder);
+    }
+
+    /**
+     * Writes the four bytes of an int with one call to the stream. Both {@code writeInt} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeIntBytes(final int value, final ByteOrder byteOrder) {
+        if (remaining() < Integer.BYTES) {
+            throw new BufferOverflowException();
+        }
+
+        numberBuffer().order(byteOrder).putInt(0, value);
+        try {
+            out.write(numberBuffer.array(), 0, Integer.BYTES);
+            position += Integer.BYTES;
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeLong(final long value) {
+        writeLongBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeLong(final long value, @NonNull final ByteOrder byteOrder) {
+        writeLongBytes(value, byteOrder);
+    }
+
+    /**
+     * Writes the eight bytes of a long with one call to the stream. Both {@code writeLong} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeLongBytes(final long value, final ByteOrder byteOrder) {
+        if (remaining() < Long.BYTES) {
+            throw new BufferOverflowException();
+        }
+
+        numberBuffer().order(byteOrder).putLong(0, value);
+        try {
+            out.write(numberBuffer.array(), 0, Long.BYTES);
+            position += Long.BYTES;
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
     // ================================================================================================================
     // Flushable Methods
 
@@ -254,5 +328,13 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
     @Override
     public void flush() throws IOException {
         out.flush();
+    }
+
+    /** Returns the buffer for one int or long, and creates it on first use */
+    private ByteBuffer numberBuffer() {
+        if (numberBuffer == null) {
+            numberBuffer = ByteBuffer.allocate(Long.BYTES);
+        }
+        return numberBuffer;
     }
 }
