@@ -7,7 +7,7 @@ val helidon = "4.5.6"
 val protobuf = "4.35.1"
 
 val junit5 = "6.1.3"
-val mockito = "5.24.0"
+val mockito = "5.25.0"
 
 dependencies { api(platform("io.netty:netty-bom:4.2.21.Final")) }
 
