@@ -7,6 +7,7 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.UncheckedIOException;
 import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.security.MessageDigest;
 import java.util.Objects;
 
@@ -22,6 +23,12 @@ public class WritableMessageDigest implements WritableSequentialData {
      * hasn't changed as expected. Both `reset()` and `digest()` reset the position to zero.
      */
     private long position = 0;
+
+    /**
+     * Holds the bytes of one int or long, so they go to the digest in one update instead of one per byte.
+     * Created on first use, so a wrapper that never writes an int or long doesn't allocate it.
+     */
+    private ByteBuffer numberBuffer;
 
     /**
      * Constructor.
@@ -110,6 +117,54 @@ public class WritableMessageDigest implements WritableSequentialData {
         position += src.writeTo(digest, offset, length);
     }
 
+    @Override
+    public void writeInt(final int value) throws BufferOverflowException, UncheckedIOException {
+        writeIntBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    @Override
+    public void writeInt(final int value, @NonNull final ByteOrder byteOrder)
+            throws BufferOverflowException, UncheckedIOException {
+        writeIntBytes(value, byteOrder);
+    }
+
+    /**
+     * Feeds the four bytes of an int to the digest with one update. Both {@code writeInt} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeIntBytes(final int value, final ByteOrder byteOrder) {
+        if (remaining() < Integer.BYTES) {
+            throw new BufferOverflowException();
+        }
+        numberBuffer().order(byteOrder).putInt(0, value);
+        digest.update(numberBuffer.array(), 0, Integer.BYTES);
+        position += Integer.BYTES;
+    }
+
+    @Override
+    public void writeLong(final long value) throws BufferOverflowException, UncheckedIOException {
+        writeLongBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    @Override
+    public void writeLong(final long value, @NonNull final ByteOrder byteOrder)
+            throws BufferOverflowException, UncheckedIOException {
+        writeLongBytes(value, byteOrder);
+    }
+
+    /**
+     * Feeds the eight bytes of a long to the digest with one update. Both {@code writeLong} methods call it, so
+     * neither calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeLongBytes(final long value, final ByteOrder byteOrder) {
+        if (remaining() < Long.BYTES) {
+            throw new BufferOverflowException();
+        }
+        numberBuffer().order(byteOrder).putLong(0, value);
+        digest.update(numberBuffer.array(), 0, Long.BYTES);
+        position += Long.BYTES;
+    }
+
     /**
      * This WritableSequentialData implementation feeds an underlying MessageDigest object, so there's not a concept
      * of a capacity here, and this method always returns Long.MAX_VALUE.
@@ -145,5 +200,13 @@ public class WritableMessageDigest implements WritableSequentialData {
     @Override
     public void skip(long count) throws UncheckedIOException {
         position += count;
+    }
+
+    /** Returns the buffer for one int or long, and creates it on first use */
+    private ByteBuffer numberBuffer() {
+        if (numberBuffer == null) {
+            numberBuffer = ByteBuffer.allocate(Long.BYTES);
+        }
+        return numberBuffer;
     }
 }

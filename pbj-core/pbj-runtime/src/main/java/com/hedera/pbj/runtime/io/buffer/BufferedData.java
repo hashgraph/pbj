@@ -757,6 +757,36 @@ public sealed class BufferedData
     /**
      * {@inheritDoc}
      */
+    @Override
+    public void writeByte2(final byte b1, final byte b2) {
+        buffer.put(b1);
+        buffer.put(b2);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeByte3(final byte b1, final byte b2, final byte b3) {
+        buffer.put(b1);
+        buffer.put(b2);
+        buffer.put(b3);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeByte4(final byte b1, final byte b2, final byte b3, final byte b4) {
+        buffer.put(b1);
+        buffer.put(b2);
+        buffer.put(b3);
+        buffer.put(b4);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
     public void writeUnsignedByte(final int b) {
         buffer.put((byte) b);
     }
