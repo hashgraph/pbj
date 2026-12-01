@@ -2,12 +2,12 @@
 group = "com.hedera.hashgraph"
 
 val antlr = "4.13.2"
-val grpc = "1.85.1"
-val helidon = "4.5.6"
+val grpc = "1.86.0"
+val helidon = "4.5.7"
 val protobuf = "4.35.1"
 
 val junit5 = "6.1.3"
-val mockito = "5.24.0"
+val mockito = "5.25.0"
 
 dependencies { api(platform("io.netty:netty-bom:4.2.21.Final")) }
 
@@ -79,5 +79,5 @@ dependencies.constraints {
     api("io.helidon.webclient:helidon-webclient-http2:$helidon") {
         because("io.helidon.webclient.http2")
     }
-    api("com.github.luben:zstd-jni:1.5.7-28") { because("com.github.luben.zstd_jni") }
+    api("com.github.luben:zstd-jni:1.6.0-1") { because("com.github.luben.zstd_jni") }
 }
