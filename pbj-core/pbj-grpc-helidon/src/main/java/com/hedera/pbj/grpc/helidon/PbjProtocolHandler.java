@@ -711,7 +711,7 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
                         bufferData.available(), Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId);
                 streamWriter.writeData(new Http2FrameData(header, bufferData), flowControl);
             } catch (final Exception e) {
-                LOGGER.log(INFO, "Failed to respond to grpc request, ending the call: " + route.method(), e);
+                LOGGER.log(DEBUG, "Failed to respond to grpc request, ending the call: " + route.method(), e);
                 route.failedResponseCounter().increment();
                 // A failed write (for example a flow-control timeout on a client that stopped reading) ends the call,
                 // so a stream kept open for its response is released even if the service never completes it.
