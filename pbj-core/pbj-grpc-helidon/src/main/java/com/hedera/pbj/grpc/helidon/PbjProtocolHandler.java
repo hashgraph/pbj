@@ -53,6 +53,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Delayed;
 import java.util.concurrent.Flow;
 import java.util.concurrent.Future;
@@ -121,6 +122,9 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
 
     /** Serializes response writes and allows only one terminal response, including initialization failures. */
     private final SendToClientSubscriber outgoing = new SendToClientSubscriber();
+
+    /** Released once the response has ended: trailers sent, the call failed, or the client reset the stream. */
+    private final CountDownLatch responseEnded = new CountDownLatch(1);
 
     /**
      * Reassembles incoming messages from the data frames. Created in {@link #init()} once the decompressor is known.
@@ -380,11 +384,20 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
                     throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Expected exactly one request message");
                 }
                 deframer.reset();
-                // HALF_CLOSED_REMOTE prevents the Helidon server from closing the stream.
-                // So we mark the stream as CLOSED as this is the only state under which
-                // the server HTTP2 stream will be properly released by Helidon.
-                currentStreamState.set(Http2StreamState.CLOSED);
-                pipeline.clientEndStreamReceived();
+                if (repliesWithStream() && !outgoing.isCompleted()) {
+                    // The client is done sending, but the response stream continues. Report the protocol-correct
+                    // HALF_CLOSED_REMOTE and keep this Helidon stream thread here until the response ends, so
+                    // Helidon keeps the stream active (idle-connection timer, flow-control settings) and still
+                    // releases it once we report CLOSED.
+                    currentStreamState.compareAndSet(Http2StreamState.OPEN, Http2StreamState.HALF_CLOSED_REMOTE);
+                    pipeline.clientEndStreamReceived();
+                    awaitResponseEnd();
+                } else {
+                    // Helidon only releases a sub-protocol stream once it reports CLOSED; it does not wake the
+                    // stream thread again after the response ends, so report CLOSED now.
+                    currentStreamState.set(Http2StreamState.CLOSED);
+                    pipeline.clientEndStreamReceived();
+                }
             }
         } catch (final Exception e) {
             // I have to propagate this error through the service interface, so it can respond to
@@ -400,6 +413,25 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
     private boolean requiresSingleRequest() {
         final ServiceInterface.MethodType type = route.method().type();
         return type == ServiceInterface.MethodType.UNARY || type == ServiceInterface.MethodType.SERVER_STREAMING;
+    }
+
+    private boolean repliesWithStream() {
+        final ServiceInterface.MethodType type = route.method().type();
+        return type == ServiceInterface.MethodType.SERVER_STREAMING
+                || type == ServiceInterface.MethodType.BIDI_STREAMING;
+    }
+
+    /**
+     * Blocks the calling Helidon stream thread until the response has ended, then reports CLOSED. Helidon interrupts
+     * this thread when the connection closes, which also ends the wait.
+     */
+    private void awaitResponseEnd() {
+        try {
+            responseEnded.await();
+        } catch (final InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        currentStreamState.set(Http2StreamState.CLOSED);
     }
 
     private void onRequestMessage(final Bytes message) {
@@ -427,6 +459,7 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
         // cancel is threadsafe
         deadlineFuture.cancel(false);
         currentStreamState.set(Http2StreamState.CLOSED);
+        responseEnded.countDown();
     }
 
     /**
@@ -586,6 +619,7 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
             // Mark the stream as closed, so that the Helidon Http2ServerStream updates its status to CLOSED,
             // and therefore the Http2Connection actually releases the stream.
             currentStreamState.set(Http2StreamState.CLOSED);
+            responseEnded.countDown();
         }
     }
 
@@ -677,8 +711,11 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
                         bufferData.available(), Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId);
                 streamWriter.writeData(new Http2FrameData(header, bufferData), flowControl);
             } catch (final Exception e) {
-                LOGGER.log(DEBUG, "Failed to respond to grpc request: " + route.method(), e);
+                LOGGER.log(INFO, "Failed to respond to grpc request, ending the call: " + route.method(), e);
                 route.failedResponseCounter().increment();
+                // A failed write (for example a flow-control timeout on a client that stopped reading) ends the call,
+                // so a stream kept open for its response is released even if the service never completes it.
+                fail(e);
                 throw new RuntimeException(e);
             } finally {
                 writeLock.unlock();
