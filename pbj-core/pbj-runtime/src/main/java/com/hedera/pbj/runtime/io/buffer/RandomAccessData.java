@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.runtime.io.buffer;
 
+import com.hedera.pbj.runtime.Utf8Tools;
 import com.hedera.pbj.runtime.io.DataEncodingException;
 import com.hedera.pbj.runtime.io.SequentialData;
 import edu.umd.cs.findbugs.annotations.NonNull;
+import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
@@ -138,6 +140,7 @@ public interface RandomAccessData {
 
     ///
     /// Writes a given byte buffer to the current object at a specified offset, in bytes.
+    /// The byte buffer is written starting from its current position and up to its limit.
     ///
     /// @return The number of bytes written.
     /// @throws BufferOverflowException if the number of available bytes in the source buffer
@@ -145,7 +148,7 @@ public interface RandomAccessData {
     ///
     default int putBytes(final long offset, @NonNull final ByteBuffer src) {
         checkOffset(offset);
-        if (offset + length() > src.remaining()) {
+        if (offset + src.remaining() > length()) {
             throw new BufferOverflowException();
         }
 
@@ -155,6 +158,38 @@ public interface RandomAccessData {
             pos++;
         }
         return pos;
+    }
+
+    ///
+    /// Writes the entire contents of the given random access data to the current
+    /// object at a specified offset.
+    ///
+    /// @param offset The offset in the current object to write at
+    /// @param src The random access object to write
+    /// @return The number of bytes written
+    /// @throws BufferOverflowException if the number of available bytes in the input
+    ///         is greater than the remaining bytes after the offset in this object
+    ///
+    default long putBytes(final long offset, @NonNull final RandomAccessData src) {
+        return src.writeTo(this, offset);
+    }
+
+    ///
+    /// Writes the given random access data to the current object at a specified offset.
+    /// Bytes from srcOffset (incl) to srcOffset + length (excl) in the given random
+    /// access object are written.
+    ///
+    /// @param offset The offset in the current object to write at
+    /// @param src The random access object to write
+    /// @param srcOffset The offset of the first byte in the random access object to write
+    /// @param length The number of bytes to write
+    /// @return The number of bytes written
+    /// @throws BufferOverflowException if the number of available bytes in the input
+    ///         is greater than the remaining bytes after the offset in this object
+    ///
+    default long putBytes(
+            final long offset, @NonNull final RandomAccessData src, final long srcOffset, final long length) {
+        return src.writeTo(this, offset, srcOffset, length);
     }
 
     /**
@@ -312,6 +347,32 @@ public interface RandomAccessData {
         }
     }
 
+    /// Puts a given int `value` as big-endian 4 bytes at a given `offset`.
+    /// @return the number of bytes written
+    default int putInt(final long offset, final int value) {
+        checkOffsetToWrite(offset, length(), Integer.BYTES);
+        putByte(offset, (byte) (value >>> 24));
+        putByte(offset + 1, (byte) (value >>> 16));
+        putByte(offset + 2, (byte) (value >>> 8));
+        putByte(offset + 3, (byte) value);
+        return Integer.BYTES;
+    }
+
+    /// Puts a given int `value` as 4 bytes at a given `offset`.
+    /// @return the number of bytes written
+    default int putInt(final long offset, final int value, final ByteOrder byteOrder) {
+        if (byteOrder == ByteOrder.BIG_ENDIAN) {
+            return putInt(offset, value);
+        } else {
+            checkOffsetToWrite(offset, length(), Integer.BYTES);
+            putByte(offset, (byte) (value));
+            putByte(offset + 1, (byte) (value >>> 8));
+            putByte(offset + 2, (byte) (value >>> 16));
+            putByte(offset + 3, (byte) (value >>> 24));
+            return Integer.BYTES;
+        }
+    }
+
     /**
      * Gets four bytes at the given {@code offset}, composing them into an unsigned int value according to the
      * Java standard big-endian byte order.
@@ -373,19 +434,38 @@ public interface RandomAccessData {
                 + (b8 & 255));
     }
 
-    /// Puts a given long `value` as a big-endian 8 bytes at a given `offset`.
+    /// Puts a given long `value` as big-endian 8 bytes at a given `offset`.
     /// @return the number of bytes written
     default int putLong(final long offset, final long value) {
         checkOffsetToWrite(offset, length(), Long.BYTES);
-        putByte(offset, (byte) ((value >>> 56) & 0xFF));
-        putByte(offset + 1, (byte) ((value >>> 48) & 0xFF));
-        putByte(offset + 2, (byte) ((value >>> 40) & 0xFF));
-        putByte(offset + 3, (byte) ((value >>> 32) & 0xFF));
-        putByte(offset + 4, (byte) ((value >>> 24) & 0xFF));
-        putByte(offset + 5, (byte) ((value >>> 16) & 0xFF));
-        putByte(offset + 6, (byte) ((value >>> 8) & 0xFF));
-        putByte(offset + 7, (byte) (value & 0xFF));
-        return 8;
+        putByte(offset, (byte) (value >>> 56));
+        putByte(offset + 1, (byte) (value >>> 48));
+        putByte(offset + 2, (byte) (value >>> 40));
+        putByte(offset + 3, (byte) (value >>> 32));
+        putByte(offset + 4, (byte) (value >>> 24));
+        putByte(offset + 5, (byte) (value >>> 16));
+        putByte(offset + 6, (byte) (value >>> 8));
+        putByte(offset + 7, (byte) value);
+        return Long.BYTES;
+    }
+
+    /// Puts a given long `value` as 8 bytes at a given `offset`.
+    /// @return the number of bytes written
+    default int putLong(final long offset, final long value, final ByteOrder byteOrder) {
+        if (byteOrder == ByteOrder.BIG_ENDIAN) {
+            return putLong(offset, value);
+        } else {
+            checkOffsetToWrite(offset, length(), Long.BYTES);
+            putByte(offset, (byte) value);
+            putByte(offset + 1, (byte) (value >>> 8));
+            putByte(offset + 2, (byte) (value >>> 16));
+            putByte(offset + 3, (byte) (value >>> 24));
+            putByte(offset + 4, (byte) (value >>> 32));
+            putByte(offset + 5, (byte) (value >>> 40));
+            putByte(offset + 6, (byte) (value >>> 48));
+            putByte(offset + 7, (byte) (value >>> 56));
+            return Long.BYTES;
+        }
     }
 
     /**
@@ -494,6 +574,10 @@ public interface RandomAccessData {
         return (int) getVarLong(Math.toIntExact(offset), zigZag);
     }
 
+    default int putVarInt(final long offset, final int value, final boolean zigZag) {
+        return putVarLong(offset, value, zigZag);
+    }
+
     /**
      * Get a 64bit protobuf varint at given {@code offset}.
      *
@@ -583,6 +667,15 @@ public interface RandomAccessData {
     /// Puts a given long `value` as a no-zigZag varint at a given `offset`.
     /// @return the number of bytes written
     default int putVarLong(final long offset, long value) {
+        return putVarLong(offset, value, false);
+    }
+
+    /// Puts a given long `value` as a varInt at a given `offset`.
+    /// @return the number of bytes written
+    default int putVarLong(final long offset, long value, final boolean zigZag) {
+        if (zigZag) {
+            value = (value << 1) ^ (value >> 63);
+        }
         long pos = offset;
         while (true) {
             if ((value & ~0x7FL) == 0) {
@@ -593,6 +686,31 @@ public interface RandomAccessData {
                 value >>>= 7;
             }
         }
+    }
+
+    default int putFloat(final long offset, final float value) {
+        return putInt(offset, Float.floatToIntBits(value));
+    }
+
+    default int putFloat(final long offset, final float value, final ByteOrder byteOrder) {
+        return putInt(offset, Float.floatToIntBits(value), byteOrder);
+    }
+
+    default int putDouble(final long offset, final double value) {
+        return putLong(offset, Double.doubleToLongBits(value));
+    }
+
+    default int putDouble(final long offset, final double value, final ByteOrder byteOrder) {
+        return putLong(offset, Double.doubleToLongBits(value), byteOrder);
+    }
+
+    /**
+     * Write a string as UTF8 bytes to this {@link RandomAccessData} at a given offset.
+     *
+     * @param value The string to write, can not be null
+     */
+    default int putUTF8(@NonNull final String value, final long offset) throws IOException {
+        return Utf8Tools.encodeUtf8(value, this, offset);
     }
 
     /**
@@ -713,33 +831,96 @@ public interface RandomAccessData {
      * of the data. The implementation relies on a well-behaved OutputStream that doesn't modify the buffer data.
      *
      * @param outStream the OutputStream to copy into
+     * @return the number of bytes written
      */
-    void writeTo(@NonNull final OutputStream outStream);
+    default long writeTo(@NonNull final OutputStream outStream) {
+        return writeTo(outStream, 0, length());
+    }
 
     /**
      * A helper method for efficient copy of our data into an OutputStream without creating a defensive copy
      * of the data. The implementation relies on a well-behaved OutputStream that doesn't modify the buffer data.
      *
-     * @param outStream The OutputStream to copy into.
-     * @param offset The offset from the start of this {@link Bytes} object to get the bytes from.
-     * @param length The number of bytes to extract.
+     * @param outStream an output stream to copy into
+     * @param offset an offset of the first byte to write
+     * @param length a number of bytes to write starting at the offset
+     * @return the number of bytes written
      */
-    void writeTo(@NonNull final OutputStream outStream, final int offset, final int length);
-
-    /**
-     * Writes the entire copy of the data into a given MessageDigest object.
-     * @param digest a MessageDigest to write data to
-     */
-    void writeTo(@NonNull final MessageDigest digest);
+    long writeTo(@NonNull final OutputStream outStream, final long offset, final long length);
 
     ///
-    /// Writes the entire copy of the data into a given random access object at a
-    /// specified offset.
+    /// Writes the entire current object into a given message digest object.
     ///
+    /// @param digest a MessageDigest to write data to
+    /// @return the number of bytes written
+    ///
+    default long writeTo(@NonNull final MessageDigest digest) {
+        return writeTo(digest, 0, length());
+    }
+
+    ///
+    /// Writes the current object into a given message digest object. Bytes from
+    /// offset (incl) to offset + length (excl) are written.
+    ///
+    /// @param digest a message digest to write data to
+    /// @param offset an offset of the first byte to write
+    /// @param length a number of bytes to write starting at the offset
+    /// @return the number of bytes written
+    ///
+    default long writeTo(@NonNull final MessageDigest digest, final long offset, final long length) {
+        checkOffset(offset);
+        checkLength(length);
+        if (length > length() - offset) {
+            throw new BufferUnderflowException();
+        }
+        for (long i = 0; i < length; i++) {
+            digest.update(getByte(offset + i));
+        }
+        return length;
+    }
+
+    ///
+    /// Writes the entire current object into a given random access object at a specified offset.
+    ///
+    /// @param dst a RandomAccessData object to write data to
+    /// @param dstOffset an offset in the destination object to write data at
+    /// @return the number of bytes written
     /// @throws BufferOverflowException if there is no room in the target object to
     ///         write all bytes from this object at the specified offset
     ///
-    long writeTo(@NonNull final RandomAccessData dst, final long dstOffset);
+    default long writeTo(@NonNull final RandomAccessData dst, final long dstOffset) {
+        return writeTo(dst, dstOffset, 0, length());
+    }
+
+    ///
+    /// Writes the current object into a given random access object at a specified offset. Bytes
+    /// from offset (incl) to offset + length (excl) are written.
+    ///
+    /// @param dst a random access object to write data to
+    /// @param dstOffset an offset in the destination object to write data at
+    /// @param offset an offset of the first byte to write
+    /// @param length a number of bytes to write starting at the offset
+    /// @return the number of bytes written
+    /// @throws BufferUnderflowException if there is no length bytes in this object starting at
+    ///         the specified offset
+    /// @throws BufferOverflowException if there is no room in the target object to
+    ///         write all bytes from this object at the specified offset
+    ///
+    default long writeTo(
+            @NonNull final RandomAccessData dst, final long dstOffset, final long offset, final long length) {
+        checkOffset(offset);
+        checkLength(length);
+        if (length > length() - offset) {
+            throw new BufferUnderflowException();
+        }
+        if (length > dst.length() - dstOffset) {
+            throw new BufferOverflowException();
+        }
+        for (long i = 0; i < length; i++) {
+            dst.putByte(dstOffset + i, getByte(offset + i));
+        }
+        return length;
+    }
 
     /**
      * Throws {@code IndexOutOfBoundsException} if the given {@code offset} is negative.
@@ -754,6 +935,15 @@ public interface RandomAccessData {
     default void checkOffset(final long offset) {
         if (offset < 0) {
             throw new IndexOutOfBoundsException("offset " + offset + " is negative");
+        }
+    }
+
+    /**
+     * Throws {@code IllegalArgumentException} if the given {@code length} is negative.
+     */
+    default void checkLength(final long length) {
+        if (length < 0) {
+            throw new IllegalArgumentException("length " + length + " is negative");
         }
     }
 

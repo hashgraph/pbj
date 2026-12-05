@@ -2,14 +2,14 @@
 group = "com.hedera.hashgraph"
 
 val antlr = "4.13.2"
-val grpc = "1.85.1"
-val helidon = "4.5.6"
+val grpc = "1.86.0"
+val helidon = "4.5.7"
 val protobuf = "4.35.1"
 
 val junit5 = "6.1.3"
-val mockito = "5.24.0"
+val mockito = "5.25.0"
 
-dependencies { api(platform("io.netty:netty-bom:4.2.19.Final")) }
+dependencies { api(platform("io.netty:netty-bom:4.2.21.Final")) }
 
 dependencies.constraints {
     api("org.antlr:antlr4-runtime:$antlr") { because("org.antlr.antlr4.runtime") }
@@ -59,7 +59,7 @@ dependencies.constraints {
     }
 
     // Testing only
-    api("com.google.guava:guava:33.7.2-jre") { because("com.google.common") }
+    api("com.google.guava:guava:33.8.0-jre") { because("com.google.common") }
     api("com.google.protobuf:protobuf-java:$protobuf") { because("com.google.protobuf") }
     api("com.google.protobuf:protobuf-java-util:$protobuf") { because("com.google.protobuf.util") }
     api("org.assertj:assertj-core:3.27.7") { because("org.assertj.core") }
@@ -79,5 +79,5 @@ dependencies.constraints {
     api("io.helidon.webclient:helidon-webclient-http2:$helidon") {
         because("io.helidon.webclient.http2")
     }
-    api("com.github.luben:zstd-jni:1.5.7-24") { because("com.github.luben.zstd_jni") }
+    api("com.github.luben:zstd-jni:1.6.0-1") { because("com.github.luben.zstd_jni") }
 }
