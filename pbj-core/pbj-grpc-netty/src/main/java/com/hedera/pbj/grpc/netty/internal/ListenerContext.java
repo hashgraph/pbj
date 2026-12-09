@@ -1,0 +1,53 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.hedera.pbj.grpc.netty.internal;
+
+import static java.util.Objects.requireNonNull;
+
+import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
+import com.hedera.pbj.grpc.common.server.GrpcRouter;
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.netty.PbjListener;
+import edu.umd.cs.findbugs.annotations.NonNull;
+import io.netty.buffer.ByteBufAllocator;
+import java.util.concurrent.Executor;
+
+/**
+ * Everything a connection on one running listener needs: its configuration, its routes, and the server's shared
+ * resources. Created by the server when it starts.
+ *
+ * @param listener the listener configuration
+ * @param router the gRPC routes of the listener's services
+ * @param callbackExecutor the executor for application callbacks of services without their own executor:
+ *     {@link GrpcServiceOptions#DIRECT_EXECUTOR} for direct mode, otherwise an executor to serialize each stream's
+ *     callbacks onto
+ * @param metrics the server's metrics listener
+ * @param allocator the server's buffer allocator
+ */
+public record ListenerContext(
+        @NonNull PbjListener listener,
+        @NonNull GrpcRouter router,
+        @NonNull Executor callbackExecutor,
+        @NonNull GrpcMetrics metrics,
+        @NonNull ByteBufAllocator allocator) {
+    /** Validates the arguments. */
+    public ListenerContext {
+        requireNonNull(listener, "listener");
+        requireNonNull(router, "router");
+        requireNonNull(callbackExecutor, "callbackExecutor");
+        requireNonNull(metrics, "metrics");
+        requireNonNull(allocator, "allocator");
+    }
+
+    /**
+     * Get the executor for a route's application callbacks: the service's own executor if it set one, otherwise
+     * {@link #callbackExecutor()}.
+     *
+     * @param route the route
+     * @return the executor; {@link GrpcServiceOptions#DIRECT_EXECUTOR} means run on the event loop
+     */
+    @NonNull
+    public Executor executorFor(@NonNull final GrpcRouter.Route route) {
+        final Executor serviceExecutor = route.options().executor();
+        return serviceExecutor != null ? serviceExecutor : callbackExecutor;
+    }
+}

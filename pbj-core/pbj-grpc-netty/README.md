@@ -1,0 +1,37 @@
+# PBJ gRPC Server (Netty)
+
+A gRPC server for PBJ services built directly on [Netty](https://netty.io) 4.2, with no `io.grpc` or Helidon
+dependency. It serves the same `ServiceInterface` implementations as `pbj-grpc-helidon`, using the transport-neutral
+call core in `pbj-grpc-common`.
+
+It produces `pbj-grpc-netty-VERSION.jar` (JPMS module `com.hedera.pbj.grpc.netty`).
+
+## Example
+
+```java
+PbjNettyServer server = PbjNettyServer.builder()
+        .listener(PbjListener.builder("plain")
+                .bind(new InetSocketAddress(50211))
+                .service(myService)                       // a PBJ ServiceInterface
+                .build())
+        .build();
+server.start();                       // binds every listener; throws UncheckedIOException on bind failure
+int port = server.port("plain");      // the bound port, useful with port 0
+...
+server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned threads
+```
+
+## Key concepts
+
+- **Listener** (`PbjListener`): one bound socket with its own services and `Http2Settings`, `SocketSettings` and
+  `ConnectionSettings`. A server can have several.
+- **Event loops** (`NettyEventLoops`): owned by the server (default, `NettyTransport.AUTO`) or shared with other
+  servers and clients; shared loops are never shut down by PBJ. `AUTO` picks io_uring, epoll, kqueue, then NIO. The
+  native transports need their Netty classes module and native jar at runtime; on the module path, add the classes
+  module with `--add-modules`, for example `--add-modules io.netty.transport.classes.epoll`.
+- **Callback mode** (`CallbackMode`): `OFFLOAD_DEFAULT` (default) runs application callbacks on a server-owned pool of
+  platform threads (up to `offloadPoolMaxThreads`, 4096 by default; work queues past that); `offload(executor)` uses
+  your executor; `DIRECT` runs them on the event loop (the application must never block). A service's own
+  `GrpcServiceOptions.executor()` overrides the listener's mode, which overrides the server's.
+
+All settings and their defaults are documented in the javadoc of the settings records.
