@@ -140,6 +140,60 @@ class NettyGrpcServerTest {
     }
 
     @Test
+    void closeConnectionEndsEveryOpenStream() throws Exception {
+        // Pipeline.closeConnection() closes the connection with all its streams, including the caller's own.
+        final GreeterServiceImpl closingGreeter = new GreeterServiceImpl() {
+            @Override
+            public Pipeline<? super HelloRequest> sayHelloStreamBidi(final Pipeline<? super HelloReply> replies) {
+                final Pipeline<? super HelloRequest> echo = super.sayHelloStreamBidi(replies);
+                return new Pipeline<HelloRequest>() {
+                    @Override
+                    public void onSubscribe(final java.util.concurrent.Flow.Subscription subscription) {
+                        echo.onSubscribe(subscription);
+                    }
+
+                    @Override
+                    public void onNext(final HelloRequest item) {
+                        if ("close".equals(item.getName())) {
+                            replies.closeConnection();
+                        } else {
+                            echo.onNext(item);
+                        }
+                    }
+
+                    @Override
+                    public void onError(final Throwable throwable) {
+                        echo.onError(throwable);
+                    }
+
+                    @Override
+                    public void onComplete() {
+                        echo.onComplete();
+                    }
+                };
+            }
+        };
+        final PbjNettyServer server = servers.start(listener -> listener.service(closingGreeter));
+        final GreeterGrpc.GreeterStub stub = GreeterGrpc.newStub(servers.channel(server));
+        final ReplyCollector other = new ReplyCollector();
+        stub.sayHelloStreamBidi(other).onNext(PBJ);
+        final ReplyCollector closing = new ReplyCollector();
+        final StreamObserver<HelloRequest> requests = stub.sayHelloStreamBidi(closing);
+        requests.onNext(PBJ);
+        requests.onNext(HelloRequest.newBuilder().setName("close").build());
+        requests.onCompleted();
+
+        for (final ReplyCollector call : List.of(closing, other)) {
+            assertThatThrownBy(() -> call.done.get(5, TimeUnit.SECONDS))
+                    .hasCauseInstanceOf(StatusRuntimeException.class)
+                    .cause()
+                    .satisfies(e -> assertThat(
+                                    ((StatusRuntimeException) e).getStatus().getCode())
+                            .isEqualTo(Status.Code.UNAVAILABLE));
+        }
+    }
+
+    @Test
     void unknownMethodIsUnimplemented() {
         final PbjNettyServer server = startGreeter();
         final MethodDescriptor<HelloRequest, HelloReply> missing =

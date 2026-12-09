@@ -834,10 +834,25 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         requestFlush();
     }
 
-    /** Close the connection gracefully with GOAWAY. May be called from any thread. */
+    /**
+     * Close the connection now, ending every open stream, as {@code Pipeline.closeConnection()} promises: the socket is
+     * closed without the graceful HTTP/2 close, which would let open streams, the caller's own included, finish. Writes
+     * queued before this are flushed first; any queued after it fail. May be called from any thread.
+     */
     void closeConnection() {
-        // Through the pipeline, so this handler's close sends GOAWAY and lets open streams finish.
-        ctx.channel().close();
+        write(new Write() {
+            @Override
+            public void run() {
+                flushNow();
+                final ChannelHandlerContext first = ctx.pipeline().firstContext();
+                (first != null ? first : ctx).close();
+            }
+
+            @Override
+            public void abort() {
+                // The event loop has stopped, so the connection is already gone.
+            }
+        });
     }
 
     /**
