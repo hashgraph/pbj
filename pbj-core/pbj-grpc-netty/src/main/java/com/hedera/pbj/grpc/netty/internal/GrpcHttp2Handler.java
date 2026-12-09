@@ -19,6 +19,9 @@ import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
+import io.netty.handler.codec.http.FullHttpRequest;
+import io.netty.handler.codec.http.HttpScheme;
+import io.netty.handler.codec.http.HttpServerUpgradeHandler;
 import io.netty.handler.codec.http2.AbstractHttp2ConnectionHandlerBuilder;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.Http2CodecUtil;
@@ -34,11 +37,14 @@ import io.netty.handler.codec.http2.Http2FrameListener;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2Settings;
 import io.netty.handler.codec.http2.Http2Stream;
+import io.netty.handler.codec.http2.HttpConversionUtil;
+import io.netty.handler.ssl.SslHandler;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
 import java.net.SocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.security.cert.Certificate;
 import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -46,6 +52,7 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import javax.net.ssl.SSLPeerUnverifiedException;
 
 /**
  * Serves native gRPC on one HTTP/2 connection. Routes each request stream to a {@link GrpcServerCall} backed by a
@@ -108,6 +115,15 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
     private SocketAddress remoteAddress;
     private DeadlineScheduler deadlines;
 
+    /** The client's verified TLS certificate chain, if it gave one. Set when the handler is added. */
+    private Optional<Certificate[]> peerCertificates = Optional.empty();
+
+    /**
+     * The stream of the HTTP/1.1 request that upgraded this connection (h2c), or 0. Its request body arrived outside
+     * HTTP/2 flow control, so no window credit is returned for it.
+     */
+    private int upgradeStreamId;
+
     /** Whether the event loop is in a read batch, which is flushed when it completes. Event loop only. */
     private boolean inRead;
 
@@ -166,6 +182,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         this.ctx = context;
         this.eventLoop = context.executor();
         this.remoteAddress = context.channel().remoteAddress();
+        this.peerCertificates = peerCertificates(context);
         this.deadlines = (delayNanos, task) -> {
             final ScheduledFuture<?> future = eventLoop.schedule(task, delayNanos, TimeUnit.NANOSECONDS);
             return () -> future.cancel(false);
@@ -179,6 +196,20 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         }
         flush(context);
         startConnectionManagement();
+    }
+
+    /** The client's TLS certificate chain, if the connection is TLS and the client gave a verified chain. */
+    @NonNull
+    private static Optional<Certificate[]> peerCertificates(@NonNull final ChannelHandlerContext context) {
+        final SslHandler ssl = context.pipeline().get(SslHandler.class);
+        if (ssl == null) {
+            return Optional.empty();
+        }
+        try {
+            return Optional.of(ssl.engine().getSession().getPeerCertificates());
+        } catch (final SSLPeerUnverifiedException e) {
+            return Optional.empty();
+        }
     }
 
     /** Start keepalive and the connection age and idle limits, as configured. */
@@ -243,6 +274,44 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
     }
 
     @Override
+    public void userEventTriggered(final ChannelHandlerContext context, final Object event) throws Exception {
+        if (event instanceof final HttpServerUpgradeHandler.UpgradeEvent upgrade) {
+            try {
+                onUpgradeRequest(context, upgrade.upgradeRequest());
+            } finally {
+                upgrade.release();
+            }
+        } else {
+            super.userEventTriggered(context, event);
+        }
+    }
+
+    /**
+     * Serve the HTTP/1.1 request that upgraded this connection to HTTP/2 (h2c). It is stream 1, which the upgrade has
+     * already created, half-closed by the client.
+     */
+    private void onUpgradeRequest(
+            @NonNull final ChannelHandlerContext context, @NonNull final FullHttpRequest request) {
+        final int streamId = Http2CodecUtil.HTTP_UPGRADE_STREAM_ID;
+        upgradeStreamId = streamId;
+        try {
+            // An HTTP/1.1 request does not carry its scheme; h2c is always plaintext.
+            request.headers().set(HttpConversionUtil.ExtensionHeaderNames.SCHEME.text(), HttpScheme.HTTP.name());
+            final Http2Headers headers = HttpConversionUtil.toHttp2Headers(request, true);
+            final ByteBuf body = request.content();
+            final boolean hasBody = body.isReadable();
+            onHeadersRead(context, streamId, headers, 0, !hasBody);
+            if (hasBody) {
+                onDataRead(context, streamId, body, 0, true);
+            }
+        } catch (final RuntimeException e) {
+            LOGGER.log(DEBUG, "Rejecting invalid h2c upgrade request", e);
+            resetStream(streamId, Http2Error.PROTOCOL_ERROR);
+        }
+        flushNow();
+    }
+
+    @Override
     public void exceptionCaught(final ChannelHandlerContext context, final Throwable cause) throws Exception {
         if (Http2CodecUtil.getEmbeddedHttp2Exception(cause) != null) {
             super.exceptionCaught(context, cause);
@@ -301,7 +370,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                     TRANSPORT,
                     authority == null ? null : authority.toString(),
                     remoteAddress,
-                    Optional.empty(),
+                    peerCertificates,
                     serverStream,
                     deadlines,
                     listener.metrics());
@@ -550,6 +619,10 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
      * closed stream is ignored: closing returned it.
      */
     void consumeBytes(@NonNull final Http2Stream stream, final int bytes) {
+        if (stream.id() == upgradeStreamId) {
+            // The h2c upgrade request's body was not flow controlled.
+            return;
+        }
         try {
             connection().local().flowController().consumeBytes(stream, bytes);
         } catch (final Http2Exception e) {

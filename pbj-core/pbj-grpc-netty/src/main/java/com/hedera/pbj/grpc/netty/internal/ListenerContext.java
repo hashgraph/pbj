@@ -8,7 +8,9 @@ import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.netty.PbjListener;
 import edu.umd.cs.findbugs.annotations.NonNull;
+import edu.umd.cs.findbugs.annotations.Nullable;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.handler.ssl.SslContext;
 import java.util.concurrent.Executor;
 
 /**
@@ -22,13 +24,15 @@ import java.util.concurrent.Executor;
  *     callbacks onto
  * @param metrics the server's metrics listener
  * @param allocator the server's buffer allocator
+ * @param sslContext the TLS context of a TLS listener, or null for plaintext
  */
 public record ListenerContext(
         @NonNull PbjListener listener,
         @NonNull GrpcRouter router,
         @NonNull Executor callbackExecutor,
         @NonNull GrpcMetrics metrics,
-        @NonNull ByteBufAllocator allocator) {
+        @NonNull ByteBufAllocator allocator,
+        @Nullable SslContext sslContext) {
     /** Validates the arguments. */
     public ListenerContext {
         requireNonNull(listener, "listener");

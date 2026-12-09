@@ -11,12 +11,12 @@ testModuleInfo {
     requires("com.google.protobuf")
     requires("com.google.protobuf.util")
     requires("io.grpc")
+    requires("io.grpc.netty")
     requires("io.grpc.protobuf")
     requires("io.grpc.stub")
     requires("org.assertj.core")
     requires("org.junit.jupiter.api")
     requiresStatic("java.annotation")
-    runtimeOnly("io.grpc.netty")
 
     exportsTo("com.google.protobuf") // for test protobufs
 }

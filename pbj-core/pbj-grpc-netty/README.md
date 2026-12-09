@@ -36,8 +36,16 @@ server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned thr
 
 ## Protocol, flow control and cancellation
 
-- **Native gRPC over HTTP/2.** Plaintext listeners serve HTTP/2 with prior knowledge. Anything else is answered with
-  HTTP/1.1 `505` and closed, until HTTP/1.1, h2c upgrade and TLS are added.
+- **Native gRPC over HTTP/2.** A plaintext listener detects the protocol from the first bytes: the HTTP/2 preface
+  (prior knowledge) starts HTTP/2; anything else is HTTP/1.1, where a client may switch to HTTP/2 with
+  `Upgrade: h2c`. The upgrade request itself is served as HTTP/2 stream 1, so it may be a gRPC call. A TLS listener
+  (`PbjListener.Builder.tls`) lets ALPN pick `h2` or `http/1.1`. Plain HTTP/1.1 requests are answered with `505` and
+  the connection closed, until HTTP/1.1 is served.
+- **TLS** (`PbjTlsConfig`, JDK provider). Key and certificate chain from PEM files (PKCS#8 key) or a
+  `KeyManagerFactory`; optional protocol and cipher suite lists; client certificates `NONE`, `OPTIONAL` or `REQUIRE`,
+  trusted from a PEM file, a `TrustManagerFactory` or the JDK default; handshake timeout (10 seconds by default). A
+  client's verified certificate chain is in `RequestOptions.remoteCertificateChain()`. Files are read and the
+  configuration checked when it is built.
 - **Inbound flow control follows the application.** A request message's HTTP/2 window credit is returned only after the
   application's `onNext` for it returns, so a slow or blocked handler slows the client down instead of buffering.
 - **Outbound backpressure.** When a stream has more than `maxPendingOutboundBytesPerStream` response bytes not yet

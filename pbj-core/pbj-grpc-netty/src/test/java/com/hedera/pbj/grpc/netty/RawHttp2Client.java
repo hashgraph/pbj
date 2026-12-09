@@ -3,6 +3,7 @@ package com.hedera.pbj.grpc.netty;
 
 import io.netty.bootstrap.Bootstrap;
 import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -68,6 +69,12 @@ final class RawHttp2Client implements AutoCloseable {
     private final Channel channel;
     private volatile ChannelHandlerContext ctx;
 
+    /** The HTTP/1.1 request that asks to upgrade to h2c, or null to start with the HTTP/2 preface. */
+    private final byte[] upgradeRequest;
+
+    /** The head of the server's HTTP/1.1 response to {@link #upgradeRequest}, up to the blank line. */
+    private final CompletableFuture<String> upgradeResponse = new CompletableFuture<>();
+
     /** Whether received data is credited back to the server at once; otherwise call {@link #windowUpdate}. */
     private volatile boolean autoWindowUpdate = true;
 
@@ -78,6 +85,19 @@ final class RawHttp2Client implements AutoCloseable {
     record GoAway(int lastStreamId, long errorCode, String debugData) {}
 
     RawHttp2Client(final int port) throws InterruptedException {
+        this(port, null);
+    }
+
+    /**
+     * Connect, optionally upgrading from HTTP/1.1. With an upgrade request, it is sent first; once the server
+     * answers {@code 101 Switching Protocols} the client sends the HTTP/2 preface. The server's response to the
+     * upgrade request itself arrives on stream 1.
+     *
+     * @param port the server's port
+     * @param upgradeRequest the full HTTP/1.1 upgrade request, or null to start with the HTTP/2 preface
+     */
+    RawHttp2Client(final int port, final byte[] upgradeRequest) throws InterruptedException {
+        this.upgradeRequest = upgradeRequest;
         channel = new Bootstrap()
                 .group(group)
                 .channel(NioSocketChannel.class)
@@ -91,6 +111,38 @@ final class RawHttp2Client implements AutoCloseable {
                 .sync()
                 .channel();
         settingsReceived.orTimeout(5, TimeUnit.SECONDS).join();
+    }
+
+    /**
+     * An HTTP/1.1 request asking to upgrade to h2c, with client settings that disable push.
+     *
+     * @param method the request method
+     * @param path the request path
+     * @param extraHeaders more header lines, each ending in CRLF
+     * @param body the request body, possibly empty
+     * @return the request bytes
+     */
+    static byte[] h2cUpgradeRequest(
+            final String method, final String path, final String extraHeaders, final byte[] body) {
+        final String head = method + " " + path + " HTTP/1.1\r\n"
+                + "Host: localhost\r\n"
+                + "Connection: Upgrade, HTTP2-Settings\r\n"
+                + "Upgrade: h2c\r\n"
+                // Base64url of one setting: ENABLE_PUSH (0x2) = 0.
+                + "HTTP2-Settings: AAIAAAAA\r\n"
+                + "Content-Length: " + body.length + "\r\n"
+                + extraHeaders
+                + "\r\n";
+        final byte[] headBytes = head.getBytes(StandardCharsets.US_ASCII);
+        final byte[] request = new byte[headBytes.length + body.length];
+        System.arraycopy(headBytes, 0, request, 0, headBytes.length);
+        System.arraycopy(body, 0, request, headBytes.length, body.length);
+        return request;
+    }
+
+    /** The head of the server's HTTP/1.1 response to the upgrade request. */
+    CompletableFuture<String> upgradeResponse() {
+        return upgradeResponse;
     }
 
     /** Standard gRPC request headers for a POST to {@code path}. */
@@ -212,9 +264,12 @@ final class RawHttp2Client implements AutoCloseable {
         group.shutdownGracefully(0, 1, TimeUnit.SECONDS).syncUninterruptibly();
     }
 
+    private static final byte[] HEAD_END = "\r\n\r\n".getBytes(StandardCharsets.US_ASCII);
+
     private final class FrameHandler extends ByteToMessageDecoder {
         private final DefaultHttp2FrameReader reader = new DefaultHttp2FrameReader();
         private final Listener listener = new Listener();
+        private boolean awaitingUpgrade;
 
         @Override
         public void handlerAdded(final ChannelHandlerContext context) {
@@ -223,15 +278,41 @@ final class RawHttp2Client implements AutoCloseable {
 
         @Override
         public void channelActive(final ChannelHandlerContext context) throws Exception {
+            if (upgradeRequest != null) {
+                awaitingUpgrade = true;
+                context.writeAndFlush(Unpooled.wrappedBuffer(upgradeRequest));
+            } else {
+                sendPreface(context);
+            }
+            super.channelActive(context);
+        }
+
+        private void sendPreface(final ChannelHandlerContext context) {
             context.write(Http2CodecUtil.connectionPrefaceBuf());
             writer.writeSettings(context, new Http2Settings(), context.newPromise());
             context.flush();
-            super.channelActive(context);
         }
 
         @Override
         protected void decode(final ChannelHandlerContext context, final ByteBuf in, final List<Object> out)
                 throws Exception {
+            if (awaitingUpgrade) {
+                final int end = ByteBufUtil.indexOf(Unpooled.wrappedBuffer(HEAD_END), in);
+                if (end < 0) {
+                    return;
+                }
+                final String head = in.readCharSequence(
+                                end - in.readerIndex() + HEAD_END.length, StandardCharsets.US_ASCII)
+                        .toString();
+                awaitingUpgrade = false;
+                upgradeResponse.complete(head);
+                if (!head.startsWith("HTTP/1.1 101")) {
+                    in.skipBytes(in.readableBytes());
+                    context.close();
+                    return;
+                }
+                sendPreface(context);
+            }
             reader.readFrame(context, in, listener);
         }
 

@@ -206,8 +206,14 @@ public final class PbjNettyServer {
     /** Create the bootstrap for one listener. */
     private ServerBootstrap bootstrap(@NonNull final PbjListener listener) {
         final SocketSettings socket = listener.socket();
-        final ListenerContext context =
-                new ListenerContext(listener, listener.router(), callbackExecutor(listener), metrics, allocator);
+        final PbjTlsConfig tls = listener.tls();
+        final ListenerContext context = new ListenerContext(
+                listener,
+                listener.router(),
+                callbackExecutor(listener),
+                metrics,
+                allocator,
+                tls == null ? null : tls.sslContext());
         final ConnectionLimiter limiter = new ConnectionLimiter(socket.maxConnections());
         final ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(eventLoops.acceptorGroup(), eventLoops.workerGroup())

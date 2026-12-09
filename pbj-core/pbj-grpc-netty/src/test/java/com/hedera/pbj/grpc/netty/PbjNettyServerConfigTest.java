@@ -153,7 +153,8 @@ class PbjNettyServerConfigTest {
                 router,
                 listenerExecutor,
                 GrpcMetrics.NOOP,
-                ByteBufAllocator.DEFAULT);
+                ByteBufAllocator.DEFAULT,
+                null);
         assertThat(context.executorFor(router.lookup("/a.Default/Call"))).isSameAs(listenerExecutor);
         assertThat(context.executorFor(router.lookup("/a.Own/Call"))).isSameAs(serviceExecutor);
     }

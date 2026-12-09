@@ -25,6 +25,7 @@ public final class PbjListener {
     private final SocketSettings socket;
     private final ConnectionSettings connection;
     private final int maxMessageSizeBytes;
+    private final PbjTlsConfig tls;
     private final GrpcRouter router;
 
     private PbjListener(@NonNull final Builder builder) {
@@ -35,6 +36,7 @@ public final class PbjListener {
         this.socket = builder.socket;
         this.connection = builder.connection;
         this.maxMessageSizeBytes = builder.maxMessageSizeBytes;
+        this.tls = builder.tls;
         final GrpcRouter.Builder routes = GrpcRouter.builder();
         for (final Registration registration : builder.services) {
             routes.service(
@@ -134,6 +136,16 @@ public final class PbjListener {
         return maxMessageSizeBytes;
     }
 
+    /**
+     * Get the TLS configuration.
+     *
+     * @return the configuration, or null if the listener is plaintext
+     */
+    @Nullable
+    public PbjTlsConfig tls() {
+        return tls;
+    }
+
     /** Get the routes to this listener's services. */
     @NonNull
     GrpcRouter router() {
@@ -158,6 +170,7 @@ public final class PbjListener {
         private SocketSettings socket = SocketSettings.DEFAULT;
         private ConnectionSettings connection = ConnectionSettings.DEFAULT;
         private int maxMessageSizeBytes = ServiceInterface.RequestOptions.DEFAULT_MAX_MESSAGE_SIZE_BYTES;
+        private PbjTlsConfig tls;
 
         private Builder(@NonNull final String name) {
             requireNonNull(name, "name");
@@ -266,6 +279,19 @@ public final class PbjListener {
                 throw new IllegalArgumentException("maxMessageSizeBytes must not be negative");
             }
             this.maxMessageSizeBytes = bytes;
+            return this;
+        }
+
+        /**
+         * Serve TLS on this listener, with ALPN choosing HTTP/2 or HTTP/1.1. Default: plaintext, where HTTP/2 is
+         * served with prior knowledge or after an HTTP/1.1 {@code Upgrade: h2c}.
+         *
+         * @param tls the TLS configuration
+         * @return this builder
+         */
+        @NonNull
+        public Builder tls(@NonNull final PbjTlsConfig tls) {
+            this.tls = requireNonNull(tls, "tls");
             return this;
         }
 
