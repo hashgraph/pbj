@@ -26,7 +26,7 @@ public final class HttpRouteTable {
     private static final System.Logger LOGGER = System.getLogger(HttpRouteTable.class.getName());
 
     /** The suffix that marks a route as a prefix. */
-    public static final String PREFIX_SUFFIX = "/*";
+    static final String PREFIX_SUFFIX = "/*";
 
     /** The answer to a path with no route. */
     static final HttpRouteResponse NOT_FOUND = HttpRouteResponse.status(404, "Not Found");
@@ -122,13 +122,32 @@ public final class HttpRouteTable {
             return;
         }
         try {
-            executor.execute(() -> respond.accept(handle(handler, request)));
+            executor.execute(() -> {
+                // Respond even if the handler throws an Error, which is rethrown after the 500 is sent.
+                HttpRouteResponse response = INTERNAL_ERROR;
+                try {
+                    response = handle(handler, request);
+                } finally {
+                    respond.accept(response);
+                }
+            });
         } catch (final RejectedExecutionException e) {
             respond.accept(UNAVAILABLE);
         }
     }
 
-    /** Run a handler, turning a failure into {@code 500}. */
+    /**
+     * Check whether a response with a status never has a body or {@code content-length}: {@code 204 No Content} and
+     * {@code 304 Not Modified}.
+     *
+     * @param status the HTTP status
+     * @return true if the response has no body
+     */
+    static boolean isBodyless(final int status) {
+        return status == 204 || status == 304;
+    }
+
+    /** Run a handler, turning an exception into {@code 500}. An {@code Error} propagates. */
     @NonNull
     private static HttpRouteResponse handle(
             @NonNull final HttpRouteHandler handler, @NonNull final HttpRouteRequest request) {

@@ -16,8 +16,8 @@ import java.util.List;
 import java.util.Map;
 
 /**
- * One bound server socket with its own services, plain HTTP routes and settings. Immutable. A server can have several listeners, for
- * example one plaintext and one TLS port.
+ * One bound server socket with its own services, plain HTTP routes and settings. Immutable. A server can have
+ * several listeners, for example one plaintext and one TLS port.
  */
 public final class PbjListener {
     private final String name;

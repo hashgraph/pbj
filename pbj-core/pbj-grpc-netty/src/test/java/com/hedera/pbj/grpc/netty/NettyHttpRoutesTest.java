@@ -231,6 +231,51 @@ class NettyHttpRoutesTest {
     }
 
     @Test
+    void handlerErrorIs500() throws Exception {
+        final PbjNettyServer server = start(listener -> listener.httpRoute("/error", _ -> {
+            throw new AssertionError("handler bug");
+        }));
+        final HttpResponse<String> response = get(HttpClient.Version.HTTP_1_1, server, "/error");
+        assertThat(response.statusCode()).isEqualTo(500);
+        // The connection is still usable.
+        assertThat(get(HttpClient.Version.HTTP_1_1, server, "/healthz/livez").statusCode())
+                .isEqualTo(200);
+        try (RawHttp2Client raw = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            final RawHttp2Client.StreamResult result = raw.headers(1, getHeaders("/error"), true);
+            result.done.get(5, TimeUnit.SECONDS);
+            assertThat(result.headers.getFirst().status().toString()).isEqualTo("500");
+        }
+    }
+
+    @Test
+    void noContentAndNotModifiedHaveNoBodyOrLength() throws Exception {
+        final byte[] ignored = "ignored".getBytes(StandardCharsets.UTF_8);
+        final PbjNettyServer server =
+                start(listener -> listener.httpRoute("/204", _ -> new HttpRouteResponse(204, null, ignored, false))
+                        .httpRoute("/304", _ -> new HttpRouteResponse(304, null, ignored, false)));
+        for (final String path : new String[] {"/204", "/304"}) {
+            final HttpResponse<String> response = get(HttpClient.Version.HTTP_1_1, server, path);
+            assertThat(response.statusCode()).isEqualTo(Integer.parseInt(path.substring(1)));
+            assertThat(response.headers().firstValue("content-length")).isEmpty();
+            assertThat(response.body()).isEmpty();
+        }
+        // The kept-alive connection is still in step: the next response is read correctly.
+        final HttpResponse<String> next = get(HttpClient.Version.HTTP_1_1, server, "/healthz/livez");
+        assertThat(next.body()).isEqualTo("OK");
+        try (RawHttp2Client raw = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            int streamId = 1;
+            for (final String path : new String[] {"/204", "/304"}) {
+                final RawHttp2Client.StreamResult result = raw.headers(streamId, getHeaders(path), true);
+                result.done.get(5, TimeUnit.SECONDS);
+                assertThat(result.headers.getFirst().status().toString()).isEqualTo(path.substring(1));
+                assertThat(result.headers.getFirst().contains("content-length")).isFalse();
+                assertThat(result.dataBytes()).isEmpty();
+                streamId += 2;
+            }
+        }
+    }
+
+    @Test
     void blockingHandlerRunsOffEventLoop() throws Exception {
         final CountDownLatch release = new CountDownLatch(1);
         final CountDownLatch blocked = new CountDownLatch(1);

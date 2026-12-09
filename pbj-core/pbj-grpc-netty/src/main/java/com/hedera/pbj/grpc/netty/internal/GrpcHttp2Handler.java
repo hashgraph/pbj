@@ -476,14 +476,17 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
 
     /** Write a plain HTTP response, ending the stream. Connection headers do not exist in HTTP/2. Event loop only. */
     private void writeRouteResponse(final int streamId, final boolean head, @NonNull final HttpRouteResponse response) {
+        final boolean bodyless = HttpRouteTable.isBodyless(response.status());
         final byte[] body = response.body();
-        final Http2Headers headers = new DefaultHttp2Headers(false, 3)
-                .status(AsciiString.of(Integer.toString(response.status())))
-                .setInt(NettyHeaders.CONTENT_LENGTH, body.length);
+        final Http2Headers headers =
+                new DefaultHttp2Headers(false, 3).status(AsciiString.of(Integer.toString(response.status())));
+        if (!bodyless) {
+            headers.setInt(NettyHeaders.CONTENT_LENGTH, body.length);
+        }
         if (response.contentType() != null) {
             headers.set(NettyHeaders.CONTENT_TYPE, response.contentType());
         }
-        final boolean noBody = head || body.length == 0;
+        final boolean noBody = head || bodyless || body.length == 0;
         writeHeaders(streamId, headers, noBody);
         if (!noBody) {
             encoder().writeData(ctx, streamId, Unpooled.wrappedBuffer(body), 0, true, ctx.newPromise());

@@ -138,7 +138,7 @@ final class Http1Handler extends ChannelInboundHandlerAdapter {
             return;
         }
         switch (RequestClassifier.classify(route.method(), route.path(), request.contentType(), listener.router())) {
-            case GRPC -> respond(ctx, request, GRPC_NEEDS_HTTP2, false);
+            case GRPC -> onEventLoop(ctx, request, GRPC_NEEDS_HTTP2);
             case HTTP_ROUTE ->
                 listener.httpRoutes()
                         .dispatch(route, listener.routeExecutor(), response -> onEventLoop(ctx, request, response));
@@ -168,16 +168,19 @@ final class Http1Handler extends ChannelInboundHandlerAdapter {
             return;
         }
         final boolean close = forceClose || response.closeConnection() || !request.keepAlive();
+        final boolean bodyless = HttpRouteTable.isBodyless(response.status());
         final byte[] body = response.body();
         final FullHttpResponse http = new DefaultFullHttpResponse(
                 HttpVersion.HTTP_1_1,
                 HttpResponseStatus.valueOf(response.status()),
-                request.head() || body.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
+                request.head() || bodyless || body.length == 0 ? Unpooled.EMPTY_BUFFER : Unpooled.wrappedBuffer(body));
         final HttpHeaders headers = http.headers();
         if (response.contentType() != null) {
             headers.set(HttpHeaderNames.CONTENT_TYPE, response.contentType());
         }
-        headers.setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        if (!bodyless) {
+            headers.setInt(HttpHeaderNames.CONTENT_LENGTH, body.length);
+        }
         if (close) {
             headers.set(HttpHeaderNames.CONNECTION, HttpHeaderValues.CLOSE);
         } else if (request.http10()) {

@@ -12,7 +12,8 @@ import java.nio.charset.StandardCharsets;
  *
  * @param status the HTTP status, 200 to 599
  * @param contentType the {@code content-type}, or null for none
- * @param body the body, sent as is; must not be changed after the response is returned
+ * @param body the body, sent as is, except for {@code 204} and {@code 304}, which never have a body or
+ *     {@code content-length}; must not be changed after the response is returned
  * @param closeConnection whether to close an HTTP/1.1 connection after the response ({@code Connection: close});
  *     ignored on HTTP/2, which has no connection headers
  */
