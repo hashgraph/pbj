@@ -371,6 +371,64 @@ class GrpcServerCallTest {
     }
 
     @Test
+    void cancelFromAnotherThreadDuringOpenIsDeliveredAfterOpenReturns() {
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        service.duringOpen = () -> {
+            final Thread canceller = Thread.ofPlatform().start(() -> call.onCancel(GrpcStatus.CANCELLED));
+            try {
+                canceller.join(2000);
+            } catch (final InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IllegalStateException(e);
+            }
+        };
+
+        call.start();
+
+        assertThat(service.app.events).containsExactly("onError:" + GrpcStatus.CANCELLED);
+        assertThat(transport.trailers).isEmpty();
+        assertThat(metrics.events)
+                .filteredOn(event -> event.startsWith("callCompleted"))
+                .containsExactly("callCompleted:" + GrpcStatus.CANCELLED);
+    }
+
+    @Test
+    void cancelRacingDataOnAnotherThreadEndsTheCallOnce() throws Exception {
+        for (int i = 0; i < 200; i++) {
+            setUp();
+            final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+            call.start();
+            final RecordingSubscription subscription = new RecordingSubscription();
+            service.responses.onSubscribe(subscription);
+            final CountDownLatch go = new CountDownLatch(1);
+            final Thread canceller = Thread.ofPlatform().start(() -> {
+                try {
+                    go.await();
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                call.onCancel(GrpcStatus.CANCELLED);
+            });
+            go.countDown();
+            for (int m = 0; m < 20; m++) {
+                call.onData(input(frame("m")), m == 19);
+            }
+            canceller.join(2000);
+
+            assertThat(call.isCompleted()).isTrue();
+            assertThat(transport.trailers).isEmpty();
+            assertThat(subscription.cancelled.get()).isEqualTo(1);
+            assertThat(metrics.events)
+                    .filteredOn(event -> event.startsWith("callCompleted"))
+                    .containsExactly("callCompleted:" + GrpcStatus.CANCELLED);
+            final List<String> events = service.app.events;
+            assertThat(events).filteredOn(event -> event.startsWith("onError")).hasSizeLessThanOrEqualTo(1);
+            // The app learns the request stream ended: either the client half-closed first, or it was cancelled.
+            assertThat(events).containsAnyOf("end", "onError:" + GrpcStatus.CANCELLED);
+        }
+    }
+
+    @Test
     void messageConsumedCalledAfterOnNextReturns() {
         final GrpcServerCall call = call(MethodType.CLIENT_STREAMING);
         final List<Integer> consumedDuringOnNext = new ArrayList<>();

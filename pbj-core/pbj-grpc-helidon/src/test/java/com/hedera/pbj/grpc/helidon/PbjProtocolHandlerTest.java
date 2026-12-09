@@ -79,6 +79,7 @@ class PbjProtocolHandlerTest {
     private ConnectionContext connectionContext;
 
     private PeerInfo remotePeer;
+    private Runnable onRemotePeer;
 
     @BeforeEach
     void setUp() {
@@ -101,6 +102,7 @@ class PbjProtocolHandlerTest {
                 Optional<Certificate[]> tlsCertificates)
                 implements PeerInfo {}
         remotePeer = new PeerInfoRecord(null, null, 0, Optional.empty(), Optional.empty());
+        onRemotePeer = () -> {};
 
         connectionContext = new ConnectionContext() {
             @Override
@@ -130,6 +132,7 @@ class PbjProtocolHandlerTest {
 
             @Override
             public PeerInfo remotePeer() {
+                onRemotePeer.run();
                 return remotePeer;
             }
 
@@ -764,6 +767,52 @@ class PbjProtocolHandlerTest {
         service.replies.onComplete();
         assertThat(streamWriter.writtenDataFrames).isEmpty();
         assertThat(streamWriter.writtenHeaders).hasSize(1);
+    }
+
+    /**
+     * Helidon reports RST_STREAM on the connection's reader thread, so it can arrive while {@code init()} is still
+     * creating or starting the call. The reset must still cancel the call once it has started.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rstDuringInitCancelsTheCall(final boolean duringOpen) {
+        final AtomicReference<PbjProtocolHandler> handlerRef = new AtomicReference<>();
+        final AtomicInteger cancels = new AtomicInteger();
+        final Runnable rst = () -> handlerRef.get().rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+        service.onOpen = () -> {
+            service.replies.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(final long n) {}
+
+                @Override
+                public void cancel() {
+                    cancels.incrementAndGet();
+                }
+            });
+            if (duringOpen) {
+                rst.run();
+            }
+        };
+        if (!duringOpen) {
+            // Before the call is created.
+            onRemotePeer = rst;
+        }
+        final PbjProtocolHandler handler = deadlineHandler();
+        handlerRef.set(handler);
+
+        handler.init();
+
+        assertThat(cancels).hasValue(1);
+        assertThat(service.error).isInstanceOfSatisfying(GrpcException.class, e -> assertThat(e.status())
+                .isEqualTo(GrpcStatus.CANCELLED));
+        assertThat(service.errorCount).isEqualTo(1);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+        // No trailers on the reset stream.
+        assertThat(streamWriter.writtenHeaders).hasSize(1);
+
+        // Data that Helidon still delivers is ignored.
+        sendAllData(handler, createRequestData("late"));
+        assertThat(service.receivedBytes).isEmpty();
     }
 
     /** A request message larger than the configured maximum fails the call with RESOURCE_EXHAUSTED. */

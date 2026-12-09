@@ -81,9 +81,19 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
     /** Adapts the Helidon {@link BufferData} of each data frame for the call. Only used by {@link #data}. */
     private final BufferDataInput bufferDataInput = new BufferDataInput();
 
-    /** The call, set by {@link #init()}; null if it could not be created. */
+    /**
+     * The call, published by {@link #init()} once it has started; null before that, or if it could not be created.
+     * Helidon reports a reset on the connection's reader thread, while {@link #init()} and {@link #data} run on the
+     * stream's own thread.
+     */
     @Nullable
     private volatile GrpcServerCall call;
+
+    /**
+     * Set by {@link #rstStream} before it reads {@link #call}. {@link #init()} publishes {@link #call} before it reads
+     * this, so a reset that arrives while the call starts is seen by at least one of them.
+     */
+    private volatile boolean reset;
 
     /** Create a new instance */
     PbjProtocolHandler(
@@ -129,6 +139,7 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
                     metrics);
         } catch (final RuntimeException e) {
             LOGGER.log(INFO, "Failed to initialize grpc protocol handler", e);
+            route.requestCounter().increment();
             metrics.requestFailedBeforeStart();
             try {
                 sendTrailers(GrpcStatus.UNKNOWN, null, true, Status.OK_200.code());
@@ -138,8 +149,13 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
             }
             return;
         }
-        call = created;
+        // Start before publishing, so a reset never cancels a call that has not started.
         created.start();
+        call = created;
+        if (reset) {
+            // The client reset the stream while the call was starting. Cancelling again is harmless.
+            created.onCancel(GrpcStatus.CANCELLED);
+        }
     }
 
     @Override
@@ -148,10 +164,14 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
         return currentStreamState.get();
     }
 
-    /** The client reset the stream: cancel the call. Nothing more is sent on the stream. */
+    /**
+     * The client reset the stream: cancel the call. Nothing more is sent on the stream. Called on the connection's
+     * reader thread, possibly while {@link #init()} or {@link #data} runs on the stream's thread.
+     */
     @Override
     public void rstStream(@NonNull final Http2RstStream rstStream) {
         currentStreamState.set(Http2StreamState.CLOSED);
+        reset = true;
         final GrpcServerCall current = call;
         if (current != null) {
             current.onCancel(GrpcStatus.CANCELLED);

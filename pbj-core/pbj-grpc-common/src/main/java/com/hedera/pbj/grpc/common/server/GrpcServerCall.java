@@ -40,7 +40,10 @@ import java.util.concurrent.locks.ReentrantLock;
  *
  * <p>Threading:
  * <ul>
- *   <li>{@link #start()}, {@link #onData} and {@link #onCancel} are called by the transport, one at a time, in order.
+ *   <li>{@link #start()} and {@link #onData} are called by the transport, one at a time, in order.
+ *   <li>{@link #onCancel} may be called from any thread once {@link #start()} has been called, including while
+ *       {@link #start()} or {@link #onData} is running on another thread. Some transports, such as Helidon, report a
+ *       stream reset on a different thread from the one that delivers the stream's data.
  *   <li>Response methods ({@link #onNext}, {@link #onComplete}, {@link #onError}) may be called by the application
  *       from any thread.
  *   <li>The deadline fires on the {@link DeadlineScheduler}'s thread.
@@ -220,6 +223,10 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
         }
         deframer = new GrpcDeframer(maxMessageSizeBytes, GrpcStatus.RESOURCE_EXHAUSTED, this::onWireMessage);
 
+        if (completed.get()) {
+            // Cancelled while starting: send nothing on the cancelled stream.
+            return;
+        }
         transport.sendHeaders(contentTypeHeader, encoding, options.acceptEncodingHeader());
         headersSent = true;
 
@@ -402,7 +409,9 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
     /**
      * The stream was cancelled by the client (RST_STREAM), the connection closed, or a GOAWAY covered the stream.
      * Nothing more is sent. The application's response subscription is cancelled and, if the client had not finished
-     * sending, its request pipeline gets {@code onError(GrpcException(status))}. Called by the transport thread.
+     * sending, its request pipeline gets {@code onError(GrpcException(status))}. May be called from any thread once
+     * {@link #start()} has been called, concurrently with {@link #start()} and {@link #onData}; only the first
+     * terminal outcome has any effect.
      *
      * @param status the status to report, normally {@link GrpcStatus#CANCELLED}
      */
