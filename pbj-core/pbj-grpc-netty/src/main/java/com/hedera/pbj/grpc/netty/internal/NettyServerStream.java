@@ -34,9 +34,10 @@ import java.util.concurrent.locks.LockSupport;
  * while that count is above the per-stream limit, and the stream is cancelled if one waits longer than the write
  * timeout. On the event loop nothing waits; the stream is cancelled if the count passes twice the limit.
  *
- * <p>Cancelling the call runs application code (the response subscription's {@code cancel()} and the request
- * pipeline's {@code onError}). In offload modes that happens on the stream's callback executor, never on the event
- * loop.
+ * <p>Cancelling the call has two parts. The call is ended as cancelled at once, wherever the cancellation is found,
+ * so a later completion by the application cannot win. Telling the application (the response subscription's
+ * {@code cancel()} and the request pipeline's {@code onError}) runs application code, so in offload modes it happens
+ * on the stream's callback executor, never on the event loop.
  *
  * <p>Inbound credit returned by {@link #messageConsumed(int)} from other threads is added up and returned to the
  * HTTP/2 flow controller by one event loop task.
@@ -57,16 +58,12 @@ final class NettyServerStream implements ServerStreamTransport {
     private final AtomicInteger pendingCredit = new AtomicInteger();
 
     private final Runnable returnCredit = this::returnPendingCredit;
-    private final Runnable cancelCall = this::cancelCall;
 
     /** Application threads waiting in {@link #awaitWritable()}. */
     private final Queue<Thread> waiters = new ConcurrentLinkedQueue<>();
 
     /** Set once the stream is closed, reset or failed; nothing more is written. */
     private volatile boolean closed;
-
-    /** Set when {@link #fail()} has arranged the call's cancellation, so closing the stream does not repeat it. */
-    private volatile boolean cancelling;
 
     /** The call; set on the event loop before the call starts. */
     private volatile GrpcServerCall call;
@@ -108,19 +105,20 @@ final class NettyServerStream implements ServerStreamTransport {
 
     /**
      * The HTTP/2 stream closed: by a reset from the client, the connection closing, a GOAWAY covering it, or normally.
-     * Parked writers are woken at once; if the call has not completed, it is cancelled, on the callback executor in
-     * offload modes. Called on the event loop.
+     * Parked writers are woken at once; if the call has not completed, it is ended as cancelled now and the
+     * application is told, on the callback executor in offload modes. Called on the event loop.
      */
     void onClosed() {
         markClosed();
         final GrpcServerCall current = call;
-        if (cancelling || current == null || current.isCompleted()) {
+        final Runnable notifyApp = current == null ? null : current.claimCancel(GrpcStatus.CANCELLED);
+        if (notifyApp == null) {
             return;
         }
         if (direct) {
-            current.onCancel(GrpcStatus.CANCELLED);
+            notifyApp.run();
         } else {
-            callbackExecutor.execute(cancelCall);
+            callbackExecutor.execute(notifyApp);
         }
     }
 
@@ -266,26 +264,26 @@ final class NettyServerStream implements ServerStreamTransport {
         }
     }
 
-    private void cancelCall() {
-        call.onCancel(GrpcStatus.CANCELLED);
-    }
-
     /**
-     * The reader is too slow: reset the stream and cancel the call. Nothing more is written. On an application thread
-     * the call is cancelled there. On the event loop, cancelling is deferred, so application code is not re-entered
-     * from inside its own {@code onNext}, and in offload modes it runs on the callback executor.
+     * The reader is too slow: end the call as cancelled and reset the stream. Nothing more is written. On an
+     * application thread the application is told there. On the event loop, telling it is deferred, so application
+     * code is not re-entered from inside its own {@code onNext}, and in offload modes it runs on the callback
+     * executor.
      */
     private void fail() {
-        cancelling = true;
         markClosed();
-        // On the event loop this may close the stream at once; onClosed leaves the cancel to the code below.
+        // Claimed before the reset, which may close the stream at once: onClosed then finds the call already ended.
+        final Runnable notifyApp = call.claimCancel(GrpcStatus.CANCELLED);
         handler.write(new ResetWrite());
+        if (notifyApp == null) {
+            return;
+        }
         if (!eventLoop.inEventLoop()) {
-            cancelCall();
+            notifyApp.run();
         } else if (direct) {
-            eventLoop.execute(cancelCall);
+            eventLoop.execute(notifyApp);
         } else {
-            callbackExecutor.execute(cancelCall);
+            callbackExecutor.execute(notifyApp);
         }
     }
 

@@ -421,6 +421,53 @@ class NettyServerFlowControlTest {
         assertThat(cancelThread.get()).startsWith("pbj-grpc-");
     }
 
+    /**
+     * In offload mode, a reset while the application is inside {@code onNext} ends the call as cancelled at once, even
+     * though the application is only told later: completing the call afterwards does not win.
+     */
+    @Test
+    void offloadResetWhileAppInOnNextBeatsLaterCompletion() throws Exception {
+        final RecordingMetrics metrics = new RecordingMetrics();
+        final CountDownLatch inOnNext = new CountDownLatch(1);
+        final CountDownLatch release = new CountDownLatch(1);
+        final ByteService service = new ByteService((method, options, replies) -> {
+            final TestPipeline pipeline = new TestPipeline(
+                    bytes -> {
+                        inOnNext.countDown();
+                        try {
+                            release.await();
+                        } catch (final InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                        }
+                        replies.onComplete();
+                    },
+                    () -> {});
+            replies.onSubscribe(pipeline.subscription());
+            opened.add(pipeline);
+            return pipeline;
+        });
+        final PbjNettyServer server =
+                servers.start(listener -> listener.service(service), builder -> builder.metrics(metrics));
+        try (RawHttp2Client client = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            client.headers(1, RawHttp2Client.grpcHeaders(path(ByteMethod.bidi), "application/grpc"), false);
+            client.data(1, RawHttp2Client.grpcFrame(HELLO), false);
+            assertThat(inOnNext.await(5, TimeUnit.SECONDS)).isTrue();
+            client.rst(1, Http2Error.CANCEL.code());
+            // Frames are handled in order: once the PING is acked, the server has handled the reset.
+            client.ping(42).get(5, TimeUnit.SECONDS);
+            release.countDown();
+
+            final TestPipeline pipeline = opened.getFirst();
+            assertThat(pipeline.error.get(5, TimeUnit.SECONDS))
+                    .isInstanceOfSatisfying(
+                            GrpcException.class, e -> assertThat(e.status()).isEqualTo(GrpcStatus.CANCELLED));
+            assertThat(pipeline.subscriptionCancelled.await(2, TimeUnit.SECONDS))
+                    .isTrue();
+            assertThat(metrics.events.stream().filter(e -> e.startsWith("callCompleted:")))
+                    .containsExactly("callCompleted:grpc:test.Bytes/bidi:" + GrpcStatus.CANCELLED);
+        }
+    }
+
     @Test
     void disconnectCancelsAllCalls() throws Exception {
         final ByteService service = new ByteService((method, options, replies) -> hold(replies));

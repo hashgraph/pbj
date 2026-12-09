@@ -16,17 +16,20 @@ import io.netty.handler.codec.http2.DefaultHttp2FrameReader;
 import io.netty.handler.codec.http2.DefaultHttp2FrameWriter;
 import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.Http2CodecUtil;
+import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2FrameAdapter;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2Settings;
 import java.io.ByteArrayOutputStream;
 import java.net.InetAddress;
+import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 /**
@@ -58,12 +61,21 @@ final class RawHttp2Client implements AutoCloseable {
     private final DefaultHttp2FrameWriter writer = new DefaultHttp2FrameWriter();
     private final Map<Integer, StreamResult> streams = new ConcurrentHashMap<>();
     private final CompletableFuture<Long> goAway = new CompletableFuture<>();
+    private final List<GoAway> goAways = new CopyOnWriteArrayList<>();
+    private final AtomicInteger pingsReceived = new AtomicInteger();
+    private final Map<Long, CompletableFuture<Void>> pingAcks = new ConcurrentHashMap<>();
     private final CompletableFuture<Void> settingsReceived = new CompletableFuture<>();
     private final Channel channel;
     private volatile ChannelHandlerContext ctx;
 
     /** Whether received data is credited back to the server at once; otherwise call {@link #windowUpdate}. */
     private volatile boolean autoWindowUpdate = true;
+
+    /** Whether the server's PINGs are acked. */
+    private volatile boolean ackPings = true;
+
+    /** A GOAWAY from the server. */
+    record GoAway(int lastStreamId, long errorCode, String debugData) {}
 
     RawHttp2Client(final int port) throws InterruptedException {
         channel = new Bootstrap()
@@ -112,6 +124,43 @@ final class RawHttp2Client implements AutoCloseable {
 
     CompletableFuture<Long> goAway() {
         return goAway;
+    }
+
+    /** Every GOAWAY received, in order. */
+    List<GoAway> goAways() {
+        return goAways;
+    }
+
+    /** How many PINGs (not acks) the server has sent. */
+    int pingsReceived() {
+        return pingsReceived.get();
+    }
+
+    /** Stop or resume acking the server's PINGs. */
+    void ackPings(final boolean ack) {
+        ackPings = ack;
+    }
+
+    /**
+     * Send a PING. Frames are handled in order, so once it is acked the server has handled everything sent before.
+     *
+     * @return completes when the server acks it
+     */
+    CompletableFuture<Void> ping(final long data) {
+        final CompletableFuture<Void> ack = pingAcks.computeIfAbsent(data, _ -> new CompletableFuture<>());
+        run(() -> writer.writePing(ctx, false, data, ctx.newPromise()));
+        return ack;
+    }
+
+    /** Send HEADERS then RST_STREAM for {@code count} new streams from {@code firstStreamId}, in one flush. */
+    void headersAndResets(final int firstStreamId, final int count, final Http2Headers headers) {
+        run(() -> {
+            for (int i = 0; i < count; i++) {
+                final int streamId = firstStreamId + 2 * i;
+                writer.writeHeaders(ctx, streamId, headers, 0, false, ctx.newPromise());
+                writer.writeRstStream(ctx, streamId, Http2Error.CANCEL.code(), ctx.newPromise());
+            }
+        });
     }
 
     Channel channel() {
@@ -202,8 +251,19 @@ final class RawHttp2Client implements AutoCloseable {
 
         @Override
         public void onPingRead(final ChannelHandlerContext context, final long data) {
-            writer.writePing(context, true, data, context.newPromise());
-            context.flush();
+            pingsReceived.incrementAndGet();
+            if (ackPings) {
+                writer.writePing(context, true, data, context.newPromise());
+                context.flush();
+            }
+        }
+
+        @Override
+        public void onPingAckRead(final ChannelHandlerContext context, final long data) {
+            final CompletableFuture<Void> ack = pingAcks.get(data);
+            if (ack != null) {
+                ack.complete(null);
+            }
         }
 
         @Override
@@ -279,6 +339,7 @@ final class RawHttp2Client implements AutoCloseable {
                 final int lastStreamId,
                 final long errorCode,
                 final ByteBuf debug) {
+            goAways.add(new GoAway(lastStreamId, errorCode, debug.toString(StandardCharsets.UTF_8)));
             goAway.complete(errorCode);
         }
     }

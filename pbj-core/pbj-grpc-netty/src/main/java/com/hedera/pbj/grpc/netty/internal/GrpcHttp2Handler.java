@@ -15,6 +15,7 @@ import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import io.netty.buffer.ByteBuf;
 import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.ByteBufUtil;
 import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPromise;
@@ -56,6 +57,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
  *
  * <p>Inbound flow control follows the application: request bytes are not returned to the client's window when read,
  * only when the call reports them consumed.
+ *
+ * <p>Connection management: client pings are checked against the ping policy ({@link KeepAliveEnforcer}); if
+ * configured, quiet connections are pinged and closed when the ping goes unanswered ({@link KeepAliveManager}), and
+ * connections are drained when too old or idle too long ({@link MaxConnectionAgeHandler}).
  */
 final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2FrameListener {
     private static final System.Logger LOGGER = System.getLogger(GrpcHttp2Handler.class.getName());
@@ -65,6 +70,9 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
 
     private static final byte[] NOT_FOUND_BODY = "Not Found".getBytes(StandardCharsets.UTF_8);
 
+    /** The payload of server keepalive pings. */
+    static final long KEEPALIVE_PING_DATA = 0xDEADL;
+
     private final ListenerContext listener;
     private final Http2Connection.PropertyKey streamKey;
     private final ByteBufInput input = new ByteBufInput();
@@ -72,6 +80,14 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
     private final long maxPendingOutboundBytes;
     private final long writeTimeoutNanos;
     private final Runnable onSaturated;
+    private final ConnectionSettings connectionSettings;
+    private final KeepAliveEnforcer keepAliveEnforcer;
+
+    /** Server keepalive, if configured; created when the handler is added. Event loop only. */
+    private KeepAliveManager keepAlive;
+
+    /** Connection age and idle limits, if configured; created when the handler is added. Event loop only. */
+    private MaxConnectionAgeHandler ageLimits;
 
     /** A write for the event loop that can be dropped, releasing what it holds, if the event loop has stopped. */
     interface Write extends Runnable {
@@ -107,6 +123,11 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
         this.streamKey = connection().newKey();
         this.connectionWindowSize = context.listener().http2().connectionWindowSize();
         final ConnectionSettings connectionSettings = context.listener().connection();
+        this.connectionSettings = connectionSettings;
+        this.keepAliveEnforcer = new KeepAliveEnforcer(
+                connectionSettings.permitKeepAliveWithoutCalls(),
+                connectionSettings.permitKeepAliveTime().toNanos(),
+                System::nanoTime);
         this.maxPendingOutboundBytes = connectionSettings.maxPendingOutboundBytesPerStream();
         this.writeTimeoutNanos = connectionSettings.writeTimeout().toNanos();
         final GrpcMetrics metrics = context.metrics();
@@ -117,6 +138,9 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
                 final NettyServerStream serverStream = stream.getProperty(streamKey);
                 if (serverStream != null) {
                     serverStream.onClosed();
+                }
+                if (ageLimits != null) {
+                    ageLimits.onStreamClosed(connection().numActiveStreams());
                 }
             }
         });
@@ -153,11 +177,60 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
             connection().local().flowController().incrementWindowSize(connectionStream, increment);
         }
         flush(context);
+        startConnectionManagement();
+    }
+
+    /** Start keepalive and the connection age and idle limits, as configured. */
+    private void startConnectionManagement() {
+        final ConnectionSettings settings = connectionSettings;
+        if (settings.keepAliveTime() != null) {
+            keepAlive = new KeepAliveManager(
+                    eventLoop,
+                    new KeepAliveManager.Pinger() {
+                        @Override
+                        public void ping() {
+                            sendPing(KEEPALIVE_PING_DATA);
+                        }
+
+                        @Override
+                        public void onPingTimeout() {
+                            LOGGER.log(DEBUG, "Closing gRPC connection: keepalive ping not answered");
+                            // Close the socket itself; there is no point in a graceful close with a silent peer.
+                            ctx.close();
+                        }
+                    },
+                    settings.keepAliveTime().toNanos(),
+                    settings.keepAliveTimeout().toNanos());
+            keepAlive.start();
+        }
+        if (MaxConnectionAgeHandler.enabled(settings.maxConnectionAge(), settings.maxConnectionIdle())) {
+            ageLimits = new MaxConnectionAgeHandler(
+                    this,
+                    eventLoop,
+                    settings.maxConnectionAge(),
+                    settings.maxConnectionAgeGrace(),
+                    settings.maxConnectionIdle());
+            ageLimits.start();
+        }
+    }
+
+    @Override
+    public void channelInactive(final ChannelHandlerContext context) throws Exception {
+        if (keepAlive != null) {
+            keepAlive.stop();
+        }
+        if (ageLimits != null) {
+            ageLimits.stop();
+        }
+        super.channelInactive(context);
     }
 
     @Override
     public void channelRead(final ChannelHandlerContext context, final Object msg) throws Exception {
         inRead = true;
+        if (keepAlive != null) {
+            keepAlive.onDataReceived();
+        }
         super.channelRead(context, msg);
     }
 
@@ -298,10 +371,28 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
     public void onSettingsRead(final ChannelHandlerContext context, final Http2Settings settings) {}
 
     @Override
-    public void onPingRead(final ChannelHandlerContext context, final long data) {}
+    public void onPingRead(final ChannelHandlerContext context, final long data) {
+        // Netty has already queued the ack.
+        if (!keepAliveEnforcer.pingAcceptable(connection().numActiveStreams() > 0)) {
+            LOGGER.log(DEBUG, "Closing gRPC connection: client sent too many pings");
+            goAway(
+                            context,
+                            connection().remote().lastStreamCreated(),
+                            Http2Error.ENHANCE_YOUR_CALM.code(),
+                            ByteBufUtil.writeAscii(context.alloc(), "too_many_pings"),
+                            context.newPromise())
+                    // Netty closes after a GOAWAY with an error, but not if a GOAWAY for this stream id was sent.
+                    .addListener(_ -> context.close());
+            context.flush();
+        }
+    }
 
     @Override
-    public void onPingAckRead(final ChannelHandlerContext context, final long data) {}
+    public void onPingAckRead(final ChannelHandlerContext context, final long data) {
+        if (ageLimits != null) {
+            ageLimits.onPingAck(data);
+        }
+    }
 
     @Override
     public void onPushPromiseRead(
@@ -433,11 +524,13 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
 
     /** Write headers or trailers. Event loop only. */
     void writeHeaders(final int streamId, @NonNull final Http2Headers headers, final boolean endOfStream) {
+        keepAliveEnforcer.resetCounters();
         encoder().writeHeaders(ctx, streamId, headers, 0, endOfStream, ctx.newPromise());
     }
 
     /** Write a DATA frame, which takes ownership of the buffer. Event loop only. */
     void writeData(final int streamId, @NonNull final ByteBuf data, @NonNull final ChannelPromise promise) {
+        keepAliveEnforcer.resetCounters();
         encoder().writeData(ctx, streamId, data, 0, false, promise);
     }
 
@@ -485,6 +578,52 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
         } catch (final RejectedExecutionException e) {
             ctx.channel().close();
         }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Used by connection management, on the event loop
+
+    /** The number of open streams. */
+    int openStreams() {
+        return connection().numActiveStreams();
+    }
+
+    /** The id of the last stream the client opened. */
+    int lastStreamCreated() {
+        return connection().remote().lastStreamCreated();
+    }
+
+    /** Whether the connection is open and no {@code GOAWAY} has been sent, so a drain may start. */
+    boolean isOpenForDrain() {
+        return ctx.channel().isActive() && !connection().goAwaySent();
+    }
+
+    /** Send and flush {@code GOAWAY(NO_ERROR)}. */
+    void sendGoAway(final int lastStreamId, @NonNull final String debugData) {
+        goAway(
+                ctx,
+                lastStreamId,
+                Http2Error.NO_ERROR.code(),
+                ByteBufUtil.writeAscii(ctx.alloc(), debugData),
+                ctx.newPromise());
+        flushNow();
+    }
+
+    /** Send and flush a {@code PING}. */
+    void sendPing(final long data) {
+        encoder().writePing(ctx, false, data, ctx.newPromise());
+        flushNow();
+    }
+
+    /**
+     * Close gracefully once open streams finish, forcing it after {@code graceMillis}. A {@code GOAWAY} must already
+     * have been sent.
+     *
+     * @param graceMillis how long open streams may continue, or -1 for no limit
+     */
+    void closeGracefully(final long graceMillis) {
+        gracefulShutdownTimeoutMillis(graceMillis);
+        ctx.channel().close();
     }
 
     // -----------------------------------------------------------------------------------------------------------------

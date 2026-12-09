@@ -47,6 +47,13 @@ server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned thr
 - **Cancellation reaches the application.** A client reset, a closed connection or a `GOAWAY` covering the stream
   cancels the call: the application's response `Flow.Subscription` is cancelled and, if the client was still sending,
   its request pipeline gets `onError(GrpcException(CANCELLED))`. A reset affects only its own stream.
+- **Connection management** (`ConnectionSettings`, as grpc-java). Optional server keepalive pings (`keepAliveTime`,
+  closed if unanswered within `keepAliveTimeout`). Clients that ping more often than `permitKeepAliveTime`, or with
+  no open calls unless `permitKeepAliveWithoutCalls`, get `GOAWAY ENHANCE_YOUR_CALM "too_many_pings"` after three
+  strikes. `maxConnectionAge` (±10% jitter) and `maxConnectionIdle` drain the connection with a double `GOAWAY`;
+  `maxConnectionAgeGrace` bounds how long open calls may continue. Keepalive, age and idle limits are **off by
+  default**, so long-lived streams are never closed unless configured. Rapid reset is limited by
+  `Http2Settings.maxRstFramesPerWindow`.
 - **Graceful stop.** `stop(grace)` sends `GOAWAY` on every connection, lets open calls finish for up to `grace`, then
   closes what is left.
 

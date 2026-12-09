@@ -416,18 +416,40 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
      * @param status the status to report, normally {@link GrpcStatus#CANCELLED}
      */
     public void onCancel(@NonNull final GrpcStatus status) {
+        final Runnable notifyApp = claimCancel(status);
+        if (notifyApp != null) {
+            notifyApp.run();
+        }
+    }
+
+    /**
+     * The first half of {@link #onCancel}: end the call as cancelled at once, without running application code, so
+     * no later completion by the application can win. Cancels the deadline and records the call as completed with
+     * {@code status}. Returns the second half, which tells the application: it cancels the response subscription
+     * and, if the client had not finished sending, gives the request pipeline
+     * {@code onError(GrpcException(status))}. A transport that must not run application code where it is, such as
+     * on an event loop, runs that later on the call's callback executor. Same threading as {@link #onCancel}.
+     *
+     * @param status the status to report, normally {@link GrpcStatus#CANCELLED}
+     * @return the application notification to run once, or null if the call had already ended
+     */
+    @Nullable
+    public Runnable claimCancel(@NonNull final GrpcStatus status) {
         requireNonNull(status);
         if (!completed.compareAndSet(false, true)) {
             // The call already ended; the application has been told.
-            return;
+            return null;
         }
         cancelDeadline();
         metrics.callCompleted(
                 transportName, route.serviceName(), route.methodName(), status, System.nanoTime() - receivedNanos);
-        cancelSubscription();
-        if (!halfClosed) {
-            notifyRequests(new GrpcException(status));
-        }
+        final boolean requestOpen = !halfClosed;
+        return () -> {
+            cancelSubscription();
+            if (requestOpen) {
+                notifyRequests(new GrpcException(status));
+            }
+        };
     }
 
     /**

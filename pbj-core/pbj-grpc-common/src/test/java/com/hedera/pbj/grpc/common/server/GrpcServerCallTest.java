@@ -355,6 +355,62 @@ class GrpcServerCallTest {
     }
 
     @Test
+    void claimedCancelWinsOverLaterCompletionAndNotifiesTheAppWhenRun() {
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        call.start();
+        final RecordingSubscription subscription = new RecordingSubscription();
+        service.responses.onSubscribe(subscription);
+
+        final Runnable notifyApp = call.claimCancel(GrpcStatus.CANCELLED);
+
+        // The terminal state is claimed at once, without running application code.
+        assertThat(notifyApp).isNotNull();
+        assertThat(call.isCompleted()).isTrue();
+        assertThat(metrics.events).contains("callCompleted:" + GrpcStatus.CANCELLED);
+        assertThat(subscription.cancelled.get()).isZero();
+        assertThat(service.app.events).isEmpty();
+
+        // The application completes before the deferred notification runs: it loses.
+        service.responses.onComplete();
+        assertThat(transport.trailers).isEmpty();
+
+        notifyApp.run();
+        assertThat(subscription.cancelled.get()).isEqualTo(1);
+        assertThat(service.app.events).containsExactly("onError:" + GrpcStatus.CANCELLED);
+        assertThat(metrics.events.stream().filter(e -> e.startsWith("callCompleted:")))
+                .containsExactly("callCompleted:" + GrpcStatus.CANCELLED);
+    }
+
+    @Test
+    void claimCancelAfterCompletionReturnsNull() {
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        call.start();
+        final RecordingSubscription subscription = new RecordingSubscription();
+        service.responses.onSubscribe(subscription);
+        service.responses.onComplete();
+
+        assertThat(call.claimCancel(GrpcStatus.CANCELLED)).isNull();
+        assertThat(subscription.cancelled.get()).isZero();
+        assertThat(service.app.events).isEmpty();
+    }
+
+    @Test
+    void claimedCancelOfHalfClosedCallOnlyCancelsSubscription() {
+        final GrpcServerCall call = call(MethodType.SERVER_STREAMING);
+        call.start();
+        final RecordingSubscription subscription = new RecordingSubscription();
+        service.responses.onSubscribe(subscription);
+        call.onData(input(frame("req")), true);
+
+        final Runnable notifyApp = call.claimCancel(GrpcStatus.CANCELLED);
+        assertThat(notifyApp).isNotNull();
+        notifyApp.run();
+
+        assertThat(subscription.cancelled.get()).isEqualTo(1);
+        assertThat(service.app.events).containsExactly("onNext:req", "end");
+    }
+
+    @Test
     void halfClosedServerStreamCancelledOnReset() {
         final GrpcServerCall call = call(MethodType.SERVER_STREAMING);
         call.start();
