@@ -759,8 +759,8 @@ public sealed class BufferedData
      */
     @Override
     public void writeByte2(final byte b1, final byte b2) {
-        buffer.put(b1);
-        buffer.put(b2);
+        buffer.order(BIG_ENDIAN);
+        buffer.putShort((short) ((b1 << 8) | (b2 & 0xFF)));
     }
 
     /**

@@ -276,9 +276,10 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
             throw new BufferOverflowException();
         }
 
-        numberBuffer().order(byteOrder).putInt(0, value);
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putInt(0, value);
         try {
-            out.write(numberBuffer.array(), 0, Integer.BYTES);
+            out.write(localBuffer.array(), 0, Integer.BYTES);
             position += Integer.BYTES;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
@@ -310,9 +311,10 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
             throw new BufferOverflowException();
         }
 
-        numberBuffer().order(byteOrder).putLong(0, value);
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putLong(0, value);
         try {
-            out.write(numberBuffer.array(), 0, Long.BYTES);
+            out.write(localBuffer.array(), 0, Long.BYTES);
             position += Long.BYTES;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);

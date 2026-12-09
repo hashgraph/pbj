@@ -296,9 +296,10 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
         if (remaining() < Integer.BYTES) {
             throw new BufferUnderflowException();
         }
+        final ByteBuffer localBuffer = numberBuffer();
         final int bytesRead;
         try {
-            bytesRead = in.readNBytes(numberBuffer().array(), 0, Integer.BYTES);
+            bytesRead = in.readNBytes(localBuffer.array(), 0, Integer.BYTES);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -307,7 +308,7 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
             eof = true;
             throw new EOFException();
         }
-        return numberBuffer.order(byteOrder).getInt(0);
+        return localBuffer.order(byteOrder).getInt(0);
     }
 
     /** {@inheritDoc} */
@@ -330,9 +331,10 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
         if (remaining() < Long.BYTES) {
             throw new BufferUnderflowException();
         }
+        final ByteBuffer localBuffer = numberBuffer();
         final int bytesRead;
         try {
-            bytesRead = in.readNBytes(numberBuffer().array(), 0, Long.BYTES);
+            bytesRead = in.readNBytes(localBuffer.array(), 0, Long.BYTES);
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -341,7 +343,7 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
             eof = true;
             throw new EOFException();
         }
-        return numberBuffer.order(byteOrder).getLong(0);
+        return localBuffer.order(byteOrder).getLong(0);
     }
 
     /** Returns the buffer for one int or long, and creates it on first use */

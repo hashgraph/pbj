@@ -136,8 +136,9 @@ public class WritableMessageDigest implements WritableSequentialData {
         if (remaining() < Integer.BYTES) {
             throw new BufferOverflowException();
         }
-        numberBuffer().order(byteOrder).putInt(0, value);
-        digest.update(numberBuffer.array(), 0, Integer.BYTES);
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putInt(0, value);
+        digest.update(localBuffer.array(), 0, Integer.BYTES);
         position += Integer.BYTES;
     }
 
@@ -160,8 +161,9 @@ public class WritableMessageDigest implements WritableSequentialData {
         if (remaining() < Long.BYTES) {
             throw new BufferOverflowException();
         }
-        numberBuffer().order(byteOrder).putLong(0, value);
-        digest.update(numberBuffer.array(), 0, Long.BYTES);
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putLong(0, value);
+        digest.update(localBuffer.array(), 0, Long.BYTES);
         position += Long.BYTES;
     }
 
