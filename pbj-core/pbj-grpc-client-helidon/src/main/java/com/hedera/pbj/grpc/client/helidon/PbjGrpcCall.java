@@ -214,6 +214,10 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
                     clientStream.sendPing();
                 }
             } while (http2Headers == null && isStreamOpen() && !call.isCompleted());
+            if (http2Headers == null && !call.isCompleted()) {
+                // The stream ended while waiting, for example with a Trailers-Only error status. Read what arrived.
+                http2Headers = clientStream.readHeaders();
+            }
 
             if (http2Headers != null && http2Headers.httpHeaders() != null) {
                 // Google GRPC server can report an erroneous grpc-status in the headers (Trailers-Only).
@@ -307,7 +311,11 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
             // Nothing to do
         }
 
-        /** Write one framed message. Blocks in Helidon's writer while the server's flow-control window is full. */
+        /**
+         * Write one framed message. Unlike the {@link ClientStreamTransport} contract asks, this blocks in Helidon's
+         * writer while the server's flow-control window is full, with the call's send lock held; only other senders of
+         * this call wait for it.
+         */
         @Override
         public void sendMessage(final Bytes payload, final boolean compressed, final boolean endOfStream) {
             PbjGrpcCall.networkBytesInspector.sent(payload);

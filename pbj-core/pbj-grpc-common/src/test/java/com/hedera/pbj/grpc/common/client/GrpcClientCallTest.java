@@ -481,13 +481,80 @@ class GrpcClientCallTest {
     }
 
     @Test
+    void cancelBeforeStartSendsNothing() {
+        final GrpcClientCall<String, String> call = call(Map.of(), Duration.ofSeconds(1));
+        call.cancel();
+        call.start();
+
+        assertThat(transport.events).containsExactly("cancel");
+        assertThat(transport.headers).isEmpty();
+        assertThat(scheduler.task).isNull();
+        assertThat(replies.events).containsExactly("error:CANCELLED");
+    }
+
+    @Test
+    void offloadReplyParseFailureAfterTrailersIsReported() throws Exception {
+        final RecordingPipeline result = offloadReplyAfterTrailers(frame(StringCodec.BAD));
+
+        assertThat(result.events).containsExactly("end", "error:INTERNAL");
+        assertThat(result.errors.getFirst().getCause()).isInstanceOf(ParseException.class);
+    }
+
+    @Test
+    void offloadReplyPipelineFailureAfterTrailersIsReported() throws Exception {
+        final RuntimeException failure = new RuntimeException("app failed");
+        replies.onNextHook = item -> {
+            throw failure;
+        };
+        final RecordingPipeline result = offloadReplyAfterTrailers(concat(frame("a"), frame("b")));
+
+        assertThat(result.events).containsExactly("next:a", "end", "error:CANCELLED");
+        assertThat(result.errors.getFirst().getCause()).isSameAs(failure);
+    }
+
+    /** Queue the replies behind a blocked executor so the server's trailers arrive before they are handled. */
+    private RecordingPipeline offloadReplyAfterTrailers(final byte[] data) throws Exception {
+        final ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            final CountDownLatch release = new CountDownLatch(1);
+            executor.execute(() -> await(release));
+            transport = new FakeClientStreamTransport(executor);
+            final GrpcClientCall<String, String> call = started();
+            call.onHeaders(headers());
+            call.onData(input(data), false);
+            call.onTrailers(headers("grpc-status", "0"));
+            release.countDown();
+
+            assertThat(replies.done.await(10, TimeUnit.SECONDS)).isTrue();
+            executor.shutdown();
+            assertThat(executor.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
+            assertThat(transport.totalConsumed()).isEqualTo(data.length);
+            return replies;
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
     void onlyOneTerminalCallbackEver() throws Exception {
+        raceTerminalOutcomes(false);
+    }
+
+    @Test
+    void onlyOneTerminalCallbackEverWithOffloadExecutor() throws Exception {
+        raceTerminalOutcomes(true);
+    }
+
+    private void raceTerminalOutcomes(final boolean offload) throws Exception {
         final ExecutorService pool = Executors.newFixedThreadPool(5);
         try {
             for (int i = 0; i < 1000; i++) {
-                transport = new FakeClientStreamTransport();
+                final ExecutorService callbacks = offload ? Executors.newSingleThreadExecutor() : null;
+                transport =
+                        callbacks == null ? new FakeClientStreamTransport() : new FakeClientStreamTransport(callbacks);
                 scheduler = new FakeScheduler();
                 replies = new RecordingPipeline();
+                final int index = i;
                 final GrpcClientCall<String, String> call = call(Map.of(), Duration.ofHours(1));
                 call.start();
                 call.onHeaders(headers());
@@ -506,7 +573,8 @@ class GrpcClientCallTest {
                         },
                         () -> {
                             barrier.await();
-                            call.onData(input(frame("x")), false);
+                            // Every other iteration the reply fails, racing a failure with the other outcomes.
+                            call.onData(input(frame(index % 2 == 0 ? "x" : StringCodec.BAD)), false);
                             call.onTrailers(headers("grpc-status", "0"));
                             return null;
                         },
@@ -526,6 +594,10 @@ class GrpcClientCallTest {
                 }
                 for (final Future<?> future : futures) {
                     future.get(10, TimeUnit.SECONDS);
+                }
+                if (callbacks != null) {
+                    callbacks.shutdown();
+                    assertThat(callbacks.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
                 }
                 final String iteration = "iteration " + i + " " + replies.events;
                 assertThat(call.isCompleted()).as(iteration).isTrue();

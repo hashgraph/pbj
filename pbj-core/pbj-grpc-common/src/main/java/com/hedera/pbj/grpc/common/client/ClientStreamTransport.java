@@ -14,7 +14,12 @@ import java.util.concurrent.Executor;
  * {@link #awaitWritable()}, which the call invokes before {@link #sendMessage} holding no lock.
  *
  * <p>{@link #cancel()} is called at most once, from any thread, and may run concurrently with a send. Once cancelled,
- * the transport must drop later sends rather than write them on the reset stream.
+ * the transport must drop later sends rather than write them on the reset stream. {@link #cancel()} may also be called
+ * before {@link #sendHeaders}, or concurrently with it, if the application cancels while the call starts.
+ *
+ * <p>Known exception: the Helidon client's {@link #sendMessage} blocks in Helidon's writer while the server's
+ * flow-control window is full, and {@link GrpcClientCall} holds its send lock meanwhile. Only other senders of the same
+ * call wait on that lock; {@link #cancel()} and reply delivery do not.
  */
 public interface ClientStreamTransport {
     /**

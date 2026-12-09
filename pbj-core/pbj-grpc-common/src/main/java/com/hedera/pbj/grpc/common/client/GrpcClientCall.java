@@ -105,6 +105,10 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
 
     private final AtomicBoolean terminalDelivered = new AtomicBoolean();
 
+    /** A reply that failed after the server ended the call; reported instead of the server's outcome. */
+    @Nullable
+    private volatile GrpcException replyFailure;
+
     /** Orders request messages and the half-close. */
     private final ReentrantLock sendLock = new ReentrantLock();
 
@@ -162,13 +166,17 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
     }
 
     /**
-     * Send the request headers and start the deadline.
+     * Send the request headers and start the deadline. Does nothing if the call was already cancelled.
      *
      * @throws IllegalArgumentException if a metadata name starts with {@code "grpc-"}; nothing is sent
      * @throws RuntimeException if the transport fails to send the headers; the call is then complete and nothing is
      *     delivered to the reply pipeline
      */
     public void start() {
+        if (completed.get()) {
+            // Cancelled before starting: send nothing.
+            return;
+        }
         final long startNanos = System.nanoTime();
         final long timeoutNanos = deadline == null ? -1 : saturatedNanos(deadline);
         final List<Map.Entry<String, String>> headers = requestHeaders(timeoutNanos);
@@ -456,16 +464,29 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
                     Codec.DEFAULT_MAX_DEPTH,
                     config.maxFieldSizeBytes());
         } catch (final ParseException e) {
-            abort(new GrpcException(GrpcStatus.INTERNAL, "Failed to parse reply", e), true);
+            failReply(new GrpcException(GrpcStatus.INTERNAL, "Failed to parse reply", e));
             return;
         } catch (final RuntimeException e) {
-            abort(asGrpcException(e), true);
+            failReply(asGrpcException(e));
             return;
         }
         try {
             replies.onNext(reply);
         } catch (final RuntimeException e) {
-            abort(new GrpcException(GrpcStatus.CANCELLED, "Reply pipeline failed", e), true);
+            failReply(new GrpcException(GrpcStatus.CANCELLED, "Reply pipeline failed", e));
+        }
+    }
+
+    /**
+     * A reply could not be handled. Called with {@link #deliveryLock} held. If the server already ended the call,
+     * which happens when replies are still queued on an offloading executor as the trailers arrive, its outcome is
+     * not yet delivered: the failure replaces it, still after {@code clientEndStreamReceived}, and later replies are
+     * dropped.
+     */
+    private void failReply(@NonNull final GrpcException error) {
+        if (!abort(error, true) && !aborted) {
+            replyFailure = error;
+            aborted = true;
         }
     }
 
@@ -481,10 +502,11 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
             } catch (final RuntimeException e) {
                 LOGGER.log(DEBUG, "Reply pipeline failed to handle the end of stream of " + fullMethodName, e);
             }
-            if (error == null) {
+            final GrpcException failure = replyFailure != null ? replyFailure : error;
+            if (failure == null) {
                 replies.onComplete();
             } else {
-                replies.onError(error);
+                replies.onError(failure);
             }
         };
         execute(() -> {
@@ -493,10 +515,14 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
         });
     }
 
-    /** The call ended locally: drop queued replies and deliver the error as soon as no callback is running. */
-    private void abort(@NonNull final GrpcException error, final boolean resetStream) {
+    /**
+     * The call ended locally: drop queued replies and deliver the error as soon as no callback is running.
+     *
+     * @return true if this ended the call, false if it had already ended
+     */
+    private boolean abort(@NonNull final GrpcException error, final boolean resetStream) {
         if (!completed.compareAndSet(false, true)) {
-            return;
+            return false;
         }
         aborted = true;
         cancelDeadline();
@@ -510,6 +536,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
         }
         terminal = () -> replies.onError(error);
         execute(this::drainTerminal);
+        return true;
     }
 
     /**

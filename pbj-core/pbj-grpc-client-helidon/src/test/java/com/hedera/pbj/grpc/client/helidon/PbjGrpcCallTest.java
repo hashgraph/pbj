@@ -752,4 +752,36 @@ public class PbjGrpcCallTest {
         assertEquals(GrpcStatus.DEADLINE_EXCEEDED, grpcException.status());
         verify(grpcClientStream).cancel();
     }
+
+    @Test
+    public void testReceiveRepliesLoopReadsTrailersOnlyStatusAfterHeaderTimeout() {
+        final Runnable runnable = fetchReceiveRepliesLoop();
+
+        final AtomicBoolean readHeadersCalled = new AtomicBoolean(false);
+        doAnswer(invocation -> {
+                    if (readHeadersCalled.compareAndSet(false, true)) {
+                        throw mock(StreamTimeoutException.class);
+                    }
+                    return http2Headers;
+                })
+                .when(grpcClientStream)
+                .readHeaders();
+        // The stream ended while the loop waited for the headers.
+        doReturn(Http2StreamState.HALF_CLOSED_REMOTE).when(grpcClientStream).streamState();
+        doReturn(false).when(headers).contains(any(HeaderName.class));
+        doReturn(true).when(headers).contains(eq(GRPC_STATUS));
+        final Header statusHeader = mock(Header.class);
+        doReturn(List.of("5")).when(statusHeader).allValues();
+        doReturn(statusHeader).when(headers).get(eq(GRPC_STATUS));
+
+        runnable.run();
+
+        final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
+        verify(pipeline, times(1)).onError(captor.capture());
+        assertEquals(
+                GrpcStatus.NOT_FOUND,
+                assertInstanceOf(GrpcException.class, captor.getValue()).status());
+        verify(pipeline).clientEndStreamReceived();
+        verifyNoMoreInteractions(pipeline);
+    }
 }
