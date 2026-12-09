@@ -10,7 +10,8 @@ PBJ has three major subsystems:
 
 1. **Compiler** — a Gradle plugin that parses `.proto` files and generates Java source code
 2. **Runtime** — the library that generated code depends on at runtime (codecs, IO abstractions, collection types)
-3. **gRPC** — a client and server implementation built on Helidon's HTTP/2 stack, with no `io.grpc` dependency
+3. **gRPC** — client and server implementations on two HTTP/2 transports, Helidon and Netty, sharing one
+   transport-neutral core, with no `io.grpc` dependency
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
@@ -33,15 +34,18 @@ PBJ has three major subsystems:
 │  ┌──────┴────────────────────────────────────┐  │           │
 │  │              gRPC Layer                   │◄─┘           │
 │  │  ┌──────────────┐  ┌───────────────────┐  │              │
-│  │  │ pbj-grpc-    │  │ pbj-grpc-client-  │  │              │
-│  │  │ helidon      │  │ helidon           │  │              │
-│  │  │ (server)     │  │ (client)          │  │              │
+│  │  │ pbj-grpc-    │  │ pbj-grpc-client-  │  │  Helidon     │
+│  │  │ helidon      │  │ helidon           │  │  transport   │
+│  │  └──────┬───────┘  └────────┬──────────┘  │              │
+│  │  ┌──────┴───────┐  ┌────────┴──────────┐  │              │
+│  │  │ pbj-grpc-    │  │ pbj-grpc-client-  │  │  Netty       │
+│  │  │ netty        │  │ netty             │  │  transport   │
 │  │  └──────┬───────┘  └────────┬──────────┘  │              │
 │  │         └────────┬──────────┘             │              │
 │  │           ┌──────┴───────┐                │              │
-│  │           │ pbj-grpc-    │                │              │
-│  │           │ common       │                │              │
-│  │           │ (compression)│                │              │
+│  │           │ pbj-grpc-    │ call cores,    │              │
+│  │           │ common       │ framing,       │              │
+│  │           │              │ compression    │              │
 │  │           └──────────────┘                │              │
 │  └───────────────────────────────────────────┘              │
 └─────────────────────────────────────────────────────────────┘
@@ -60,7 +64,9 @@ PBJ is organized as two independent top-level Gradle projects. All modules under
 | `pbj-grpc-helidon`           | `com.hedera.pbj.grpc.helidon`        | gRPC and gRPC-Web server on Helidon WebServer                            |
 | `pbj-grpc-helidon-config`    | `com.hedera.pbj.grpc.helidon.config` | Helidon annotation processor config for gRPC server                      |
 | `pbj-grpc-client-helidon`    | `com.hedera.pbj.grpc.client.helidon` | gRPC client using Helidon HTTP/2 WebClient                               |
-| `pbj-grpc-common`            | `com.hedera.pbj.grpc.common`         | Shared gRPC utilities (framing, timeouts, compression transformers)      |
+| `pbj-grpc-netty`             | `com.hedera.pbj.grpc.netty`          | gRPC and gRPC-Web server, plus plain HTTP routes, directly on Netty 4.2  |
+| `pbj-grpc-client-netty`      | `com.hedera.pbj.grpc.client.netty`   | gRPC client directly on Netty 4.2                                        |
+| `pbj-grpc-common`            | `com.hedera.pbj.grpc.common`         | Transport-neutral gRPC core: server and client calls, framing, routing   |
 | `hiero-dependency-versions/` | —                                    | BOM for dependency version management                                    |
 
 ### `pbj-integration-tests/` — Validation Suite
@@ -90,7 +96,21 @@ pbj-grpc-client-helidon (client)
 ├── pbj-runtime
 ├── pbj-grpc-common
 └── io.helidon.webclient.http2
+
+pbj-grpc-netty (server)
+├── pbj-runtime
+├── pbj-grpc-common
+└── io.netty.codec.http2, io.netty.codec.http, io.netty.handler (+ common, buffer, transport, resolver, codec,
+    codec.compression); optional: io.netty.transport.classes.{epoll,io_uring,kqueue}
+
+pbj-grpc-client-netty (client)
+├── pbj-runtime
+├── pbj-grpc-common
+└── the same Netty modules as pbj-grpc-netty
 ```
+
+`pbj-grpc-common` depends on neither Helidon nor Netty. An application picks a transport by depending on its
+modules; both can be used in one process.
 
 The compiler has no runtime dependency on `pbj-runtime` — it generates code that imports runtime types, but the compiler itself only needs ANTLR and Gradle APIs.
 
@@ -166,7 +186,55 @@ Static utility classes provide the low-level read/write primitives that generate
 
 ## gRPC Architecture
 
-PBJ implements gRPC directly on Helidon's HTTP/2 stack, without depending on Google's `io.grpc` library. This provides low-level control over bytes and framing, eliminates a large transitive dependency tree, and allows fail-fast security behavior.
+PBJ implements gRPC itself, without depending on Google's `io.grpc` library, on two HTTP/2 transports: Helidon (`pbj-grpc-helidon`, `pbj-grpc-client-helidon`) and Netty (`pbj-grpc-netty`, `pbj-grpc-client-netty`). This provides low-level control over bytes and framing, eliminates a large transitive dependency tree, and allows fail-fast security behavior.
+
+### Transports and the Shared Core
+
+The protocol logic lives once, in `pbj-grpc-common`, and each transport is a thin adapter over it:
+
+```
+                      ServiceInterface / GrpcClient / GrpcCall / Pipeline   (pbj-runtime)
+                                             │
+              pbj-grpc-common (no Helidon, no Netty)
+              ├── server: GrpcRouter, GrpcServerCall, GrpcWebServerCall, GrpcServiceOptions, GrpcTimeout
+              │           └── ServerStreamTransport   ◄── implemented by each server adapter
+              ├── client: GrpcClientCall, GrpcClientCallConfig
+              │           └── ClientStreamTransport   ◄── implemented by each client adapter
+              ├── framing: GrpcDeframer, GrpcFramer, Base64ChunkDecoder, InboundCredit
+              ├── web: CORS, content negotiation and limits for gRPC-Web
+              ├── compression: zstd registration
+              └── metrics: GrpcMetrics listener interface
+                     ▲                                   ▲
+       ┌─────────────┴─────────────┐       ┌─────────────┴─────────────┐
+       │ Helidon adapters          │       │ Netty adapters            │
+       │ PbjProtocolHandler        │       │ GrpcHttp2Handler,         │
+       │ PbjGrpcWebService         │       │ NettyServerStream         │
+       │ PbjGrpcCall               │       │ NettyClientStream         │
+       └───────────────────────────┘       └───────────────────────────┘
+```
+
+The server call core owns the call state machine: routing by `:path`, header validation and compression
+negotiation, deframing and size limits, serialized delivery to the application's request pipeline, deadlines, and
+exactly one trailer per call. The client call core owns request headers, framing, reply deframing and parsing,
+trailer and status handling, `cancel()` and deadlines. Because both transports run the same cores, a service or
+client behaves the same on either; the differences are configuration, threading and connection management.
+
+Shared behaviour:
+
+- **Cancellation reaches the application.** When a client resets a stream or disconnects, the request pipeline gets
+  `onError(GrpcException(CANCELLED))` if it was still open, and the response `Flow.Subscription` is cancelled. A
+  passed deadline does the same with `DEADLINE_EXCEEDED`. Response messages after that are ignored. (On Helidon, as
+  far as Helidon reports resets and disconnects to the protocol handler.)
+- **Client errors are always `GrpcException`s:** the server's status from the trailers, `UNAVAILABLE` for a lost
+  connection, `INTERNAL` for an unparsable reply, `CANCELLED` after `cancel()` or `close()`, `DEADLINE_EXCEEDED` after
+  the call's deadline (including a server `CANCELLED` that arrives after the deadline).
+- **Inbound flow control** (`InboundCredit`, used by the Netty server and client): a complete message's HTTP/2
+  window credit is returned only after the application's `onNext` returns, so a slow application slows the sender.
+  The bytes of a message still arriving are credited at once while no complete message waits for the application,
+  so a message larger than the window can arrive. On Helidon, Helidon manages the window itself and runs each
+  stream's callbacks on that stream's own virtual thread.
+
+These were behaviour changes for Helidon users; see the [migration guide](netty-migration-guide.md#behaviour-changes).
 
 ### Runtime gRPC Interfaces
 
@@ -234,7 +302,7 @@ PbjProtocolHandler
 
 The server supports all four gRPC call types (unary, client-streaming, server-streaming, bidirectional) and handles deadline propagation via the `grpc-timeout` header.
 
-`PbjProtocolSelector` declines requests with an `application/grpc-web*` content type, so Helidon passes them on to the `HttpRouting`. There, `PbjGrpcWebService` serves gRPC-Web over HTTP/1.1 and HTTP/2: it reads the request body, deframes it (decoding base64 first in text mode), calls the same `ServiceInterface.open(...)`, and writes the replies as frames followed by a final trailers frame flagged `0x80`, instead of HTTP/2 trailers. It also answers CORS preflight requests. Both handlers share the transport-neutral framing code in `pbj-grpc-common` (`GrpcDeframer`, `GrpcFramer`, `Base64ChunkDecoder`). Server request options and timeout parsing live in `pbj-grpc-helidon`. The client uses the same `GrpcDeframer` through a bounded message queue, preserving wire compression flags until response processing.
+`PbjProtocolSelector` declines requests with an `application/grpc-web*` content type, so Helidon passes them on to the `HttpRouting`. There, `PbjGrpcWebService` serves gRPC-Web over HTTP/1.1 and HTTP/2: it reads the request body, deframes it (decoding base64 first in text mode), calls the same `ServiceInterface.open(...)`, and writes the replies as frames followed by a final trailers frame flagged `0x80`, instead of HTTP/2 trailers. It also answers CORS preflight requests. Both handlers run the shared server call core in `pbj-grpc-common` (`GrpcServerCall` and `GrpcWebServerCall`), which also holds request options and timeout parsing.
 
 Native gRPC and gRPC-Web are registered separately because Helidon routes them through different protocol APIs. Share the same `PbjConfig` and `PbjGrpcServiceConfig` instances explicitly so message limits and compression settings stay aligned:
 
@@ -288,7 +356,51 @@ PbjGrpcCall<Req, Reply> (implements GrpcCall)
         └── On trailers: checks grpc-status, calls onComplete/onError
 ```
 
-The client supports custom metadata (propagated as HTTP/2 headers), TLS configuration, and connection pooling via the underlying WebClient.
+The protocol work in this diagram is done by the shared `GrpcClientCall`; `PbjGrpcCall` adapts it to a Helidon HTTP/2 client stream. The client supports custom metadata (propagated as HTTP/2 headers) and TLS configuration. It opens one HTTP/2 connection when created and does not reconnect.
+
+### Server (`pbj-grpc-netty`)
+
+`PbjNettyServer` serves one or more listeners (`PbjListener`), each a bound socket with its own services, plain HTTP
+routes, optional gRPC-Web, TLS and settings. Each connection has one Netty pipeline:
+
+```
+accepted socket
+    │
+    ├── TLS listener: SslHandler, then ALPN picks h2 or http/1.1
+    └── plaintext:    ProtocolDetector reads the first bytes:
+                      HTTP/2 preface → HTTP/2 (prior knowledge); otherwise HTTP/1.1, with h2c upgrade
+    │
+    ▼
+GrpcHttp2Handler (Http2ConnectionHandler + frame listener, one per connection)
+    ├── RequestClassifier: native gRPC, gRPC-Web, or plain HTTP route
+    ├── NettyServerStream per stream (implements ServerStreamTransport), stored on the Http2Stream
+    │   └── GrpcServerCall from pbj-grpc-common
+    ├── DATA as pooled ByteBufs straight into the deframer; window credit returned after onNext
+    └── writes through Http2ConnectionEncoder, one flush per batch
+Http1Handler (HTTP/1.1): plain routes and gRPC-Web
+```
+
+There is one handler per connection rather than a child channel per stream, so there are no per-frame or
+per-stream channel objects; Netty's HTTP/2 codec supplies flow control and the protocol hardening (rapid reset,
+header and SETTINGS limits, empty frames). Event loops come from `NettyEventLoops`: owned by the server (io_uring,
+epoll, kqueue or NIO, whichever is available) or shared with other servers and clients. The event loop is never
+blocked. Application callbacks run on a per-server pool of platform threads by default (one stream's callbacks at a
+time, in order, up to 4096 threads, queueing past that), on a given executor, or directly on the event loop
+(`CallbackMode.DIRECT`) for applications that never block. Response writes from application threads wait while the
+stream is too far behind, up to `writeTimeout`; writes on the event loop never wait.
+
+The deadline timer and stream resets run on the event loop, so the application's `Flow.Subscription.cancel()` is
+called there; it must be fast and non-blocking (Reactive Streams rule 3.5 already requires it to be thread-safe).
+
+### Client (`pbj-grpc-client-netty`)
+
+`PbjNettyGrpcClient` implements `GrpcClient`. It keeps one HTTP/2 connection, opened by the first call and opened
+again by the next call after it fails or the server sends `GOAWAY`; all calls are streams on it. Netty's event loop
+owns the connection and its HPACK state, so the client is safe to use from any number of threads. Each call is a
+`NettyClientStream` (implementing `ClientStreamTransport`) driving the shared `GrpcClientCall`. Replies are delivered
+on the client's own platform-thread pool by default, one call's callbacks at a time, or on the event loop with
+`DIRECT_CALLBACKS`. `sendRequest` never throws on a dead connection; the call fails with `UNAVAILABLE` instead.
+Liveness is an HTTP/2 keepalive ping (`keepAlive(interval, timeout)`); a per-call `idleTimeout` is optional.
 
 ### Compression (`pbj-grpc-common`)
 
@@ -317,15 +429,15 @@ Custom compression algorithms can be registered at runtime via `GrpcCompression.
                 │
  5. Application creates ServiceInterface implementation
                 │
- 6. Helidon WebServer starts, discovers PbjProtocolProvider
+ 6. Server starts: Helidon WebServer (discovers PbjProtocolProvider) or PbjNettyServer
                 │
  7. Client sends gRPC request (HTTP/2 POST)
                 │
- 8. PbjProtocolHandler deframes → Codec.parse() → ServiceInterface.open()
+ 8. GrpcServerCall deframes → Codec.parse() → ServiceInterface.open()
                 │
  9. Service method returns response
                 │
-10. Codec.write() → PbjProtocolHandler frames → HTTP/2 response
+10. Codec.write() → GrpcServerCall frames → HTTP/2 response
 ```
 
 ### Serialization Round-Trip
@@ -357,7 +469,7 @@ Each generated message produces four distinct classes (model, schema, proto code
 
 ### No `io.grpc` Dependency
 
-PBJ implements the gRPC wire protocol directly on Helidon's HTTP/2 stack. This eliminates `io.grpc`'s large transitive dependency tree, gives PBJ full control over byte handling and framing, and enables features like custom compression and fail-fast security behavior that are difficult to achieve through `io.grpc`'s abstractions.
+PBJ implements the gRPC wire protocol itself, on Helidon's or Netty's HTTP/2 stack. This eliminates `io.grpc`'s large transitive dependency tree, gives PBJ full control over byte handling and framing, and enables features like custom compression and fail-fast security behavior that are difficult to achieve through `io.grpc`'s abstractions. The Netty transport uses Netty 4.2 directly, also without `grpc-netty`: Netty 4.2 ships real JPMS modules and needs only nine of them (`io.netty.common`, `buffer`, `transport`, `resolver`, `codec`, `codec.compression`, `codec.http`, `handler`, `codec.http2`). `io.grpc` is used only in tests, to check wire compatibility with standard gRPC clients and servers.
 
 ### Two Write Paths
 
@@ -381,6 +493,7 @@ Model objects defer expensive computations (`hashCode()`, `protobufEncodedSize()
 | Proto parsing | ANTLR                     | 4.13.2  |
 | HTTP/2 server | Helidon WebServer         | 4.5.6   |
 | HTTP/2 client | Helidon WebClient         | 4.5.6   |
+| HTTP/2 (alt.) | Netty (server and client) | 4.2     |
 | Compression   | zstd-jni                  | —       |
 | Testing       | JUnit 5, Mockito, AssertJ | —       |
 | Benchmarks    | JMH                       | —       |

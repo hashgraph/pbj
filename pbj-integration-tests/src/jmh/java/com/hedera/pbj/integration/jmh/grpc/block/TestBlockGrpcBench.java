@@ -2,13 +2,14 @@
 package com.hedera.pbj.integration.jmh.grpc.block;
 
 import com.hedera.pbj.grpc.common.compression.ZstdGrpcTransformer;
-import com.hedera.pbj.grpc.helidon.PbjGrpcServiceConfig;
 import com.hedera.pbj.integration.grpc.GrpcTestUtils;
 import com.hedera.pbj.integration.grpc.PortsAllocator;
 import com.hedera.pbj.integration.jmh.grpc.NetworkLatencySimulator;
 import com.hedera.pbj.integration.jmh.grpc.PbjGrpcBench;
 import com.hedera.pbj.runtime.Codec;
 import com.hedera.pbj.runtime.grpc.GrpcClient;
+import com.hedera.pbj.runtime.grpc.GrpcException;
+import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -47,7 +48,7 @@ import pbj.integration.tests.pbj.integration.tests.TestBlockStreamerInterface;
  * Benchmark state parameters:
  *  - PayloadWeight enum
  *  - encodings (e.g. "gzip", or "gzip,identity")
- *  - streamCount in StreamingState below
+ *  - transport: "helidon" runs the Helidon server and client, "netty" the Netty server and client
  */
 @SuppressWarnings("unused")
 @State(Scope.Benchmark)
@@ -68,12 +69,14 @@ public class TestBlockGrpcBench {
         NetworkLatencySimulator.simulate(1_000, true);
     }
 
-    static TestBlockStreamerInterface.TestBlockStreamerClient createClient(final int port, final String[] encodings) {
+    static TestBlockStreamerInterface.TestBlockStreamerClient createClient(
+            final PbjGrpcBench.Transport transport, final int port, final String[] encodings) {
         final GrpcClient grpcClient;
         if (encodings == null || encodings.length == 0) {
-            grpcClient = GrpcTestUtils.createGrpcClient(port, GrpcTestUtils.PROTO_OPTIONS);
+            grpcClient = GrpcTestUtils.createGrpcClient(transport.client(), port, GrpcTestUtils.PROTO_OPTIONS);
         } else {
             grpcClient = GrpcTestUtils.createGrpcClient(
+                    transport.client(),
                     port,
                     GrpcTestUtils.PROTO_OPTIONS,
                     encodings[0],
@@ -93,6 +96,9 @@ public class TestBlockGrpcBench {
         @Param({"identity", "gzip", "zstd", "zstd10", "zstd-5"})
         String encodings;
 
+        @Param({"helidon", "netty"})
+        String transport;
+
         PortsAllocator.Port port;
         PbjGrpcBench.ServerHandle server;
         TestBlockStreamerInterface.TestBlockStreamerClient client;
@@ -100,12 +106,11 @@ public class TestBlockGrpcBench {
         @Setup(Level.Trial)
         public void setup() {
             final String[] splitEncodings = encodings.split(",");
-            final PbjGrpcServiceConfig serviceConfig =
-                    new PbjGrpcServiceConfig(splitEncodings[0], Set.of(splitEncodings));
+            final PbjGrpcBench.Transport serverTransport = PbjGrpcBench.Transport.of(transport);
             port = GrpcTestUtils.PORTS.acquire();
             server = PbjGrpcBench.ServerHandle.start(
-                    port.port(), new TestBlockStreamerService(maxBlockSize), serviceConfig);
-            client = createClient(port.port(), splitEncodings);
+                    serverTransport, port.port(), new TestBlockStreamerService(maxBlockSize), splitEncodings);
+            client = createClient(serverTransport, port.port(), splitEncodings);
         }
 
         @TearDown(Level.Trial)
@@ -175,6 +180,12 @@ public class TestBlockGrpcBench {
                         // PbjGrpcCall may try and ping the server during the processing. This results in
                         // calling this method. And this seems to happen often enough to print this error
                         // more often than we'd like. So we just ignore this particular error altogether here.
+                        return;
+                    }
+                    if (throwable instanceof GrpcException grpcException
+                            && grpcException.status() == GrpcStatus.CANCELLED) {
+                        // The bidi calls are never completed, so closing the client at the end of a trial cancels
+                        // them. That is expected, not a failure.
                         return;
                     }
                     new RuntimeException(throwable).printStackTrace();

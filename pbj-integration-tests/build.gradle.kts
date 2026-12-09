@@ -56,6 +56,7 @@ testModuleInfo {
 jmhModuleInfo {
     requires("com.hedera.pbj.runtime")
     requires("com.hedera.pbj.grpc.common")
+    requires("com.hedera.pbj.grpc.netty")
     requires("com.google.protobuf.util")
     requires("io.helidon.common")
     requires("io.helidon.webserver")
@@ -211,4 +212,6 @@ tasks.withType<Test>().configureEach {
     // Some also need more memory
     minHeapSize = "512m"
     maxHeapSize = "4096m"
+    // Report every Netty ByteBuf leak, as the pbj-core Netty modules' tests do
+    systemProperties["io.netty.leakDetection.level"] = "PARANOID"
 }

@@ -285,6 +285,11 @@ server.stop(Duration);     // GOAWAY → drain until timeout → force close; sh
   .consumeBytes`) is returned only after the app's `onNext` for that message returns. A slow or parking app (BN's
   publisher) therefore slows the client through standard HTTP/2 flow control, without blocking the event loop or
   buffering without limit. In `DIRECT` mode this is immediate.
+- **Partly received messages** (`InboundCredit` in `pbj-grpc-common`, used by both Netty modules). The bytes of a
+  message still arriving are credited at once while no complete message is waiting for the app, as grpc-java does,
+  so a message larger than the HTTP/2 window can arrive. While a complete message waits for the app they are held
+  back too, and credited once the app catches up. Backpressure is kept, because credit for complete messages is
+  returned only after `onNext`; at most about one window is buffered besides the message being assembled.
 - **Outbound:** the response `Pipeline` encodes the 5-byte prefix + payload into a pooled `ByteBuf` (one copy from
   `Bytes`) and writes via the encoder. Calls from non-event-loop threads are handed to the event loop.
   - **Backpressure:** if the stream's pending outbound bytes are above a high-water mark, `onNext` from a
@@ -456,6 +461,9 @@ Stage 1 is the riskiest and could be its own PR if the reviewers prefer.
 - Client keeps one HTTP/2 connection per client, reconnecting lazily; no connection pool (§8).
 - `GrpcCall.cancel()` default throws `UnsupportedOperationException` for third-party implementations (§9).
 - Plain configuration builders, no Helidon-style config blueprints.
+- Inbound credit for a partly received message is returned while no complete message is waiting for the app, so
+  messages larger than the HTTP/2 window can arrive; credit for complete messages still waits for `onNext`, so
+  backpressure is kept (§7.4, `InboundCredit`).
 
 ## 15. Left to the builder
 Class and package names; exact default values not fixed above (following gRPC/Netty conventions); internal
