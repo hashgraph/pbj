@@ -25,6 +25,8 @@ jvmDependencyConflicts.consistentResolution {
 javaModuleDependencies {
     moduleNameToGA.put("com.hedera.pbj.integration.tests", "com.hedera.pbj:pbj-integration-tests")
     moduleNameToGA.put("com.hedera.pbj.grpc.common", "com.hedera.pbj:pbj-grpc-common")
+    moduleNameToGA.put("com.hedera.pbj.grpc.netty", "com.hedera.pbj:pbj-grpc-netty")
+    moduleNameToGA.put("com.hedera.pbj.grpc.client.netty", "com.hedera.pbj:pbj-grpc-client-netty")
 }
 
 mainModuleInfo {
@@ -40,6 +42,7 @@ testModuleInfo {
     requires("com.google.protobuf.util")
     requires("com.hedera.pbj.grpc.helidon")
     runtimeOnly("com.hedera.pbj.grpc.client.helidon")
+    requires("com.hedera.pbj.grpc.netty")
     requires("io.helidon.common")
     runtimeOnly("io.helidon.common.tls")
     runtimeOnly("io.helidon.webclient.api")
