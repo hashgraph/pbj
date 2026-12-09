@@ -26,6 +26,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
@@ -293,6 +294,131 @@ class NettyServerFlowControlTest {
                     .isTrue();
             assertThat(client.goAway()).isNotDone();
         }
+    }
+
+    /**
+     * Two application threads writing to one stream under backpressure both wait and are both woken as the reader
+     * catches up. The reader is slow for longer than the write timeout, but each wait is short, so the stream is never
+     * reset.
+     */
+    @Test
+    void concurrentWritersOnOneStreamBothProgress() throws Exception {
+        final int writers = 2;
+        final int perWriter = 200;
+        final int messageSize = 16 * KIB;
+        final ByteService service = new ByteService((method, options, replies) -> {
+            final AtomicInteger finished = new AtomicInteger();
+            final TestPipeline pipeline = new TestPipeline(
+                    request -> {
+                        for (int w = 0; w < writers; w++) {
+                            final int writer = w;
+                            Thread.ofPlatform().name("app-writer-" + w).start(() -> {
+                                for (int i = 0; i < perWriter; i++) {
+                                    final byte[] message = new byte[messageSize];
+                                    ByteBuffer.wrap(message).putInt(writer).putInt(i);
+                                    replies.onNext(Bytes.wrap(message));
+                                }
+                                if (finished.incrementAndGet() == writers) {
+                                    replies.onComplete();
+                                }
+                            });
+                        }
+                    },
+                    () -> {});
+            replies.onSubscribe(pipeline.subscription());
+            opened.add(pipeline);
+            return pipeline;
+        });
+        final PbjNettyServer server = servers.start(listener -> listener.service(service)
+                .connection(ConnectionSettings.builder()
+                        .maxPendingOutboundBytesPerStream(64 * KIB)
+                        .writeTimeout(Duration.ofMillis(800))
+                        .build()));
+        try (RawHttp2Client client = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            client.autoWindowUpdate(false);
+            final int[] nextSeq = new int[writers];
+            final AtomicInteger outOfOrder = new AtomicInteger();
+            final AtomicInteger received = new AtomicInteger();
+            final GrpcDeframer deframer = new GrpcDeframer(2 * messageSize, (flag, message) -> {
+                final int writer = message.getInt(0);
+                if (message.getInt(4) != nextSeq[writer]++) {
+                    outOfOrder.incrementAndGet();
+                }
+                received.incrementAndGet();
+            });
+            final RawHttp2Client.StreamResult result = client.stream(1);
+            result.dataConsumer = data -> {
+                final byte[] bytes = new byte[data.readableBytes()];
+                data.readBytes(bytes);
+                deframer.add(bytes, 0, bytes.length);
+            };
+            client.headers(1, RawHttp2Client.grpcHeaders(path(ByteMethod.serverStream), "application/grpc"), false);
+            client.data(1, RawHttp2Client.grpcFrame(HELLO), true);
+            // Slow for twice the write timeout, crediting a little every 25 ms.
+            final long slowUntil = System.nanoTime() + Duration.ofMillis(1600).toNanos();
+            while (System.nanoTime() < slowUntil) {
+                client.windowUpdate(1, 8 * KIB);
+                Thread.sleep(25);
+            }
+            assertThat(result.rst).isNotDone();
+            client.autoWindowUpdate(true);
+            client.windowUpdate(1, 16 * 1024 * KIB);
+            result.done.get(30, TimeUnit.SECONDS);
+            assertThat(result.rst).isNotDone();
+            assertThat(result.last().get("grpc-status").toString()).isEqualTo("0");
+            assertThat(received.get()).isEqualTo(writers * perWriter);
+            assertThat(outOfOrder.get()).isZero();
+        }
+    }
+
+    /**
+     * In offload mode, cancelling a call runs the application's {@code Subscription.cancel()} on the callback
+     * executor, so a slow cancel does not hold up the event loop and the other calls on the connection.
+     */
+    @Test
+    void slowSubscriptionCancelDoesNotStallEventLoop() throws Exception {
+        final CountDownLatch cancelStarted = new CountDownLatch(1);
+        final AtomicReference<String> cancelThread = new AtomicReference<>();
+        final ByteService service = new ByteService((method, options, replies) -> {
+            if (method == ByteMethod.unary) {
+                return echo(replies);
+            }
+            final TestPipeline pipeline = new TestPipeline(bytes -> {}, () -> {});
+            replies.onSubscribe(new java.util.concurrent.Flow.Subscription() {
+                @Override
+                public void request(final long n) {}
+
+                @Override
+                public void cancel() {
+                    cancelThread.set(Thread.currentThread().getName());
+                    cancelStarted.countDown();
+                    try {
+                        Thread.sleep(500);
+                    } catch (final InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
+            });
+            opened.add(pipeline);
+            return pipeline;
+        });
+        final PbjNettyServer server = servers.start(listener -> listener.service(service));
+        final ManagedChannel channel = servers.channel(server);
+        final Collector collector = new Collector();
+        final StreamObserver<byte[]> requests = bidi(channel, collector);
+        requests.onNext(HELLO);
+        Await.until(Duration.ofSeconds(5), () -> !opened.isEmpty());
+        requests.onError(new RuntimeException("cancel"));
+        assertThat(cancelStarted.await(5, TimeUnit.SECONDS)).isTrue();
+        final long start = System.nanoTime();
+        final byte[] reply = ClientCalls.blockingUnaryCall(
+                channel,
+                ByteMethod.unary.descriptor(),
+                CallOptions.DEFAULT.withDeadlineAfter(5, TimeUnit.SECONDS),
+                HELLO);
+        assertThat(reply).isEqualTo(HELLO);
+        assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofMillis(300));
+        assertThat(cancelThread.get()).startsWith("pbj-grpc-");
     }
 
     @Test

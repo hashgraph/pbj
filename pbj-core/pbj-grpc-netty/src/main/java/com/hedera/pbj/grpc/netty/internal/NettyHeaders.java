@@ -42,6 +42,18 @@ final class NettyHeaders implements GrpcRequestHeaders {
         }
     }
 
+    /**
+     * Trailers with only {@code grpc-status}, for each code. Shared and never modified: Netty only reads headers it
+     * encodes, including headers queued behind flow-controlled data.
+     */
+    private static final Http2Headers[] STATUS_TRAILERS = new Http2Headers[STATUS_CODES.length];
+
+    static {
+        for (int code = 0; code < STATUS_CODES.length; code++) {
+            STATUS_TRAILERS[code] = new DefaultHttp2Headers(false, 1).add(GRPC_STATUS, STATUS_CODES[code]);
+        }
+    }
+
     private final Http2Headers headers;
 
     /**
@@ -115,7 +127,7 @@ final class NettyHeaders implements GrpcRequestHeaders {
      * @param trailersOnly whether this is a Trailers-Only response, which also carries {@code :status} and
      *     {@code content-type}
      * @param httpStatus the HTTP status of a Trailers-Only response
-     * @return the trailers
+     * @return the trailers, which must not be modified: common ones are shared
      */
     @NonNull
     static Http2Headers trailers(
@@ -123,6 +135,9 @@ final class NettyHeaders implements GrpcRequestHeaders {
             @Nullable final String message,
             final boolean trailersOnly,
             final int httpStatus) {
+        if (!trailersOnly && message == null) {
+            return STATUS_TRAILERS[status.ordinal()];
+        }
         final Http2Headers trailers = new DefaultHttp2Headers(false, 5);
         if (trailersOnly) {
             trailers.status(httpStatus == 200 ? STATUS_OK : AsciiString.of(Integer.toString(httpStatus)))

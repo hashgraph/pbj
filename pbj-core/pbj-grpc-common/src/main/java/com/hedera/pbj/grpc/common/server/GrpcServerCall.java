@@ -464,10 +464,9 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
         transport.awaitWritable();
         writeLock.lock();
         try {
-            if (completed.get()) {
+            if (completed.get() || !transport.sendMessage(payload, compressor != null)) {
                 return;
             }
-            transport.sendMessage(payload, compressor != null);
         } finally {
             writeLock.unlock();
         }

@@ -42,6 +42,7 @@ import java.util.Optional;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
@@ -72,8 +73,14 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
     private final long writeTimeoutNanos;
     private final Runnable onSaturated;
 
+    /** A write for the event loop that can be dropped, releasing what it holds, if the event loop has stopped. */
+    interface Write extends Runnable {
+        /** Drop the write without running it. Called on any thread. */
+        void abort();
+    }
+
     /** Writes from other threads, drained in order on the event loop. */
-    private final Queue<Runnable> writes = new ConcurrentLinkedQueue<>();
+    private final Queue<Write> writes = new ConcurrentLinkedQueue<>();
 
     private final AtomicBoolean drainScheduled = new AtomicBoolean();
     private final Runnable drainTask = this::drainScheduledWrites;
@@ -351,7 +358,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
      *
      * @param write the write
      */
-    void write(@NonNull final Runnable write) {
+    void write(@NonNull final Write write) {
         if (eventLoop.inEventLoop()) {
             if (!writes.isEmpty()) {
                 // Keep order with writes queued from other threads.
@@ -364,9 +371,29 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
         } else {
             writes.add(write);
             if (drainScheduled.compareAndSet(false, true)) {
-                eventLoop.execute(drainTask);
+                try {
+                    eventLoop.execute(drainTask);
+                } catch (final RejectedExecutionException e) {
+                    // The event loop has stopped, so the connection is gone: drop what is queued.
+                    abortWrites();
+                }
             }
         }
+    }
+
+    /** Drop every queued write. Used when the event loop can no longer run them. */
+    private void abortWrites() {
+        do {
+            Write write;
+            while ((write = writes.poll()) != null) {
+                try {
+                    write.abort();
+                } catch (final RuntimeException e) {
+                    LOGGER.log(DEBUG, "Failed to drop a gRPC write", e);
+                }
+            }
+            drainScheduled.set(false);
+        } while (!writes.isEmpty() && drainScheduled.compareAndSet(false, true));
     }
 
     private void drainScheduledWrites() {
@@ -376,7 +403,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
     }
 
     private void drainWrites() {
-        Runnable write;
+        Write write;
         while ((write = writes.poll()) != null) {
             try {
                 write.run();
@@ -450,10 +477,14 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
      * @param graceMillis how long open streams may continue
      */
     void shutdownGracefully(final long graceMillis) {
-        eventLoop.execute(() -> {
-            gracefulShutdownTimeoutMillis(graceMillis);
+        try {
+            eventLoop.execute(() -> {
+                gracefulShutdownTimeoutMillis(graceMillis);
+                ctx.channel().close();
+            });
+        } catch (final RejectedExecutionException e) {
             ctx.channel().close();
-        });
+        }
     }
 
     // -----------------------------------------------------------------------------------------------------------------

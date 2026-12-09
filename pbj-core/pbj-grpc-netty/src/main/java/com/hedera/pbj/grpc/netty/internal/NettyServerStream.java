@@ -5,6 +5,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.server.GrpcServerCall;
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.common.server.ServerStreamTransport;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
@@ -15,7 +16,10 @@ import io.netty.channel.ChannelFutureListener;
 import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.util.concurrent.EventExecutor;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
@@ -26,9 +30,13 @@ import java.util.concurrent.locks.LockSupport;
  *
  * <p>Send methods may be called from any thread and never block: work for the event loop is handed to the handler,
  * which runs it at once on the event loop, or queues it for the event loop in order. Outbound backpressure counts the
- * bytes of response messages not yet written to the socket. An application thread waits in {@link #awaitWritable()}
- * while that count is above the per-stream limit, and the stream is cancelled if it waits longer than the write
+ * bytes of response messages not yet written to the socket. Application threads wait in {@link #awaitWritable()}
+ * while that count is above the per-stream limit, and the stream is cancelled if one waits longer than the write
  * timeout. On the event loop nothing waits; the stream is cancelled if the count passes twice the limit.
+ *
+ * <p>Cancelling the call runs application code (the response subscription's {@code cancel()} and the request
+ * pipeline's {@code onError}). In offload modes that happens on the stream's callback executor, never on the event
+ * loop.
  *
  * <p>Inbound credit returned by {@link #messageConsumed(int)} from other threads is added up and returned to the
  * HTTP/2 flow controller by one event loop task.
@@ -38,6 +46,7 @@ final class NettyServerStream implements ServerStreamTransport {
     private final Http2Stream stream;
     private final EventExecutor eventLoop;
     private final Executor callbackExecutor;
+    private final boolean direct;
     private final long maxPendingBytes;
     private final long writeTimeoutNanos;
 
@@ -48,13 +57,16 @@ final class NettyServerStream implements ServerStreamTransport {
     private final AtomicInteger pendingCredit = new AtomicInteger();
 
     private final Runnable returnCredit = this::returnPendingCredit;
+    private final Runnable cancelCall = this::cancelCall;
 
-    /** The application thread waiting in {@link #awaitWritable()}, if any. */
-    @Nullable
-    private volatile Thread waiter;
+    /** Application threads waiting in {@link #awaitWritable()}. */
+    private final Queue<Thread> waiters = new ConcurrentLinkedQueue<>();
 
     /** Set once the stream is closed, reset or failed; nothing more is written. */
     private volatile boolean closed;
+
+    /** Set when {@link #fail()} has arranged the call's cancellation, so closing the stream does not repeat it. */
+    private volatile boolean cancelling;
 
     /** The call; set on the event loop before the call starts. */
     private volatile GrpcServerCall call;
@@ -78,6 +90,7 @@ final class NettyServerStream implements ServerStreamTransport {
         this.stream = requireNonNull(stream);
         this.eventLoop = handler.eventLoop();
         this.callbackExecutor = requireNonNull(callbackExecutor);
+        this.direct = callbackExecutor == GrpcServiceOptions.DIRECT_EXECUTOR;
         this.maxPendingBytes = maxPendingBytes;
         this.writeTimeoutNanos = writeTimeoutNanos;
     }
@@ -95,14 +108,19 @@ final class NettyServerStream implements ServerStreamTransport {
 
     /**
      * The HTTP/2 stream closed: by a reset from the client, the connection closing, a GOAWAY covering it, or normally.
-     * If the call has not completed, it is cancelled. Called on the event loop.
+     * Parked writers are woken at once; if the call has not completed, it is cancelled, on the callback executor in
+     * offload modes. Called on the event loop.
      */
     void onClosed() {
-        closed = true;
-        wakeWaiter();
+        markClosed();
         final GrpcServerCall current = call;
-        if (current != null && !current.isCompleted()) {
+        if (cancelling || current == null || current.isCompleted()) {
+            return;
+        }
+        if (direct) {
             current.onCancel(GrpcStatus.CANCELLED);
+        } else {
+            callbackExecutor.execute(cancelCall);
         }
     }
 
@@ -113,11 +131,7 @@ final class NettyServerStream implements ServerStreamTransport {
     public void sendHeaders(
             @NonNull final String contentType, @NonNull final String encoding, @NonNull final String acceptEncoding) {
         final Http2Headers headers = NettyHeaders.responseHeaders(contentType, encoding, acceptEncoding);
-        handler.write(() -> {
-            if (canSend()) {
-                handler.writeHeaders(stream.id(), headers, false);
-            }
-        });
+        handler.write(new HeadersWrite(headers, false));
     }
 
     @Override
@@ -127,8 +141,8 @@ final class NettyServerStream implements ServerStreamTransport {
         }
         final Thread current = Thread.currentThread();
         final long deadline = System.nanoTime() + writeTimeoutNanos;
-        // Publish the waiter before checking again, so a write completing in between always wakes it.
-        waiter = current;
+        // Register before checking again, so a write completing in between always wakes this thread.
+        waiters.add(current);
         try {
             while (pendingBytes.get() > maxPendingBytes && !closed) {
                 final long remaining = deadline - System.nanoTime();
@@ -143,14 +157,14 @@ final class NettyServerStream implements ServerStreamTransport {
                 LockSupport.parkNanos(this, remaining);
             }
         } finally {
-            waiter = null;
+            waiters.remove(current);
         }
     }
 
     @Override
-    public void sendMessage(@NonNull final Bytes payload, final boolean compressed) {
+    public boolean sendMessage(@NonNull final Bytes payload, final boolean compressed) {
         if (closed) {
-            return;
+            return false;
         }
         final int length = (int) payload.length();
         final int size = GrpcDeframer.PREFIX_LENGTH + length;
@@ -159,7 +173,7 @@ final class NettyServerStream implements ServerStreamTransport {
             // The event loop cannot wait, and the reader is far behind: give up on this stream.
             pendingBytes.addAndGet(-size);
             fail();
-            return;
+            return false;
         }
         final ByteBuf buf = handler.alloc().buffer(size);
         try {
@@ -172,18 +186,8 @@ final class NettyServerStream implements ServerStreamTransport {
             written(size);
             throw e;
         }
-        handler.write(() -> writeMessage(buf, size));
-    }
-
-    /** Write one framed message. Runs on the event loop. */
-    private void writeMessage(@NonNull final ByteBuf buf, final int size) {
-        if (!canSend()) {
-            buf.release();
-            written(size);
-            return;
-        }
-        handler.writeData(
-                stream.id(), buf, handler.newPromise().addListener((ChannelFutureListener) _ -> written(size)));
+        handler.write(new MessageWrite(buf, size));
+        return true;
     }
 
     @Override
@@ -192,21 +196,12 @@ final class NettyServerStream implements ServerStreamTransport {
             @Nullable final String message,
             final boolean trailersOnly,
             final int httpStatus) {
-        final Http2Headers trailers = NettyHeaders.trailers(status, message, trailersOnly, httpStatus);
-        handler.write(() -> {
-            if (canSend()) {
-                handler.writeHeaders(stream.id(), trailers, true);
-            }
-        });
+        handler.write(new HeadersWrite(NettyHeaders.trailers(status, message, trailersOnly, httpStatus), true));
     }
 
     @Override
     public void reset() {
-        handler.write(() -> {
-            if (stream.state() != Http2Stream.State.CLOSED) {
-                handler.resetStream(stream.id());
-            }
-        });
+        handler.write(new ResetWrite());
     }
 
     @Override
@@ -222,7 +217,12 @@ final class NettyServerStream implements ServerStreamTransport {
         if (eventLoop.inEventLoop()) {
             handler.consumeBytes(stream, wireBytes);
         } else if (pendingCredit.getAndAdd(wireBytes) == 0) {
-            eventLoop.execute(returnCredit);
+            try {
+                eventLoop.execute(returnCredit);
+            } catch (final RejectedExecutionException e) {
+                // The event loop has stopped, so the connection is gone and its credit no longer matters.
+                pendingCredit.set(0);
+            }
         }
     }
 
@@ -250,25 +250,107 @@ final class NettyServerStream implements ServerStreamTransport {
     /** A message's bytes left the stream's queue: written, failed or dropped. */
     private void written(final int size) {
         if (pendingBytes.addAndGet(-size) <= maxPendingBytes) {
-            wakeWaiter();
+            wakeWaiters();
         }
     }
 
-    private void wakeWaiter() {
-        final Thread thread = waiter;
-        if (thread != null) {
+    /** Nothing more is written; release every waiting writer. */
+    private void markClosed() {
+        closed = true;
+        wakeWaiters();
+    }
+
+    private void wakeWaiters() {
+        for (final Thread thread : waiters) {
             LockSupport.unpark(thread);
         }
     }
 
-    /** The reader is too slow: reset the stream and cancel the call. Nothing more is written. */
+    private void cancelCall() {
+        call.onCancel(GrpcStatus.CANCELLED);
+    }
+
+    /**
+     * The reader is too slow: reset the stream and cancel the call. Nothing more is written. On an application thread
+     * the call is cancelled there. On the event loop, cancelling is deferred, so application code is not re-entered
+     * from inside its own {@code onNext}, and in offload modes it runs on the callback executor.
+     */
     private void fail() {
-        closed = true;
-        handler.write(() -> {
+        cancelling = true;
+        markClosed();
+        // On the event loop this may close the stream at once; onClosed leaves the cancel to the code below.
+        handler.write(new ResetWrite());
+        if (!eventLoop.inEventLoop()) {
+            cancelCall();
+        } else if (direct) {
+            eventLoop.execute(cancelCall);
+        } else {
+            callbackExecutor.execute(cancelCall);
+        }
+    }
+
+    /** A write of this stream for the event loop. If the event loop can no longer run it, the stream is closed. */
+    private abstract class StreamWrite implements GrpcHttp2Handler.Write {
+        @Override
+        public void abort() {
+            markClosed();
+        }
+    }
+
+    /** Response headers or trailers. */
+    private final class HeadersWrite extends StreamWrite {
+        private final Http2Headers headers;
+        private final boolean endOfStream;
+
+        HeadersWrite(@NonNull final Http2Headers headers, final boolean endOfStream) {
+            this.headers = headers;
+            this.endOfStream = endOfStream;
+        }
+
+        @Override
+        public void run() {
+            if (canSend()) {
+                handler.writeHeaders(stream.id(), headers, endOfStream);
+            }
+        }
+    }
+
+    /** One framed response message, which owns its buffer until written or dropped. */
+    private final class MessageWrite extends StreamWrite {
+        private final ByteBuf buf;
+        private final int size;
+
+        MessageWrite(@NonNull final ByteBuf buf, final int size) {
+            this.buf = buf;
+            this.size = size;
+        }
+
+        @Override
+        public void run() {
+            if (!canSend()) {
+                buf.release();
+                written(size);
+                return;
+            }
+            handler.writeData(
+                    stream.id(), buf, handler.newPromise().addListener((ChannelFutureListener) _ -> written(size)));
+        }
+
+        @Override
+        public void abort() {
+            buf.release();
+            written(size);
+            super.abort();
+        }
+    }
+
+    /** RST_STREAM CANCEL, unless the stream is already closed. */
+    private final class ResetWrite extends StreamWrite {
+        @Override
+        public void run() {
             if (stream.state() != Http2Stream.State.CLOSED) {
                 handler.resetStream(stream.id());
             }
-        });
-        call.onCancel(GrpcStatus.CANCELLED);
+        }
     }
 }

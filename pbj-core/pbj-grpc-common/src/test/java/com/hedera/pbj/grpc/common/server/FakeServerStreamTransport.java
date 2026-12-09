@@ -63,10 +63,11 @@ final class FakeServerStreamTransport implements ServerStreamTransport {
     }
 
     @Override
-    public void sendMessage(final Bytes payload, final boolean compressed) {
+    public boolean sendMessage(final Bytes payload, final boolean compressed) {
         messages.add(payload);
         compressedFlags.add(compressed);
         events.add("message:" + payload.length());
+        return true;
     }
 
     @Override

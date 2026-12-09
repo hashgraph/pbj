@@ -248,13 +248,14 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
 
     /** Write one framed message. Blocks in Helidon's writer while the peer's flow-control window is exhausted. */
     @Override
-    public void sendMessage(@NonNull final Bytes payload, final boolean compressed) {
+    public boolean sendMessage(@NonNull final Bytes payload, final boolean compressed) {
         try {
             final BufferData bufferData = BufferData.create(
                     GrpcFramer.frame(compressed ? GrpcFramer.COMPRESSED_FLAG : GrpcFramer.UNCOMPRESSED_FLAG, payload));
             final Http2FrameHeader header = Http2FrameHeader.create(
                     bufferData.available(), Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId);
             streamWriter.writeData(new Http2FrameData(header, bufferData), flowControl);
+            return true;
         } catch (final RuntimeException e) {
             LOGGER.log(DEBUG, "Failed to respond to grpc request: " + route.method(), e);
             metrics.responseFailed();

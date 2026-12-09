@@ -38,8 +38,10 @@ public interface ServerStreamTransport {
      *
      * @param payload the message payload, already compressed if {@code compressed} is true
      * @param compressed whether the payload is compressed with the response {@code grpc-encoding}
+     * @return true if the message was queued for sending, false if the transport dropped it because the stream is
+     *     closed or has failed
      */
-    void sendMessage(Bytes payload, boolean compressed);
+    boolean sendMessage(Bytes payload, boolean compressed);
 
     /**
      * Send the trailers that end the response. Must not block.

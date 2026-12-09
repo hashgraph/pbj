@@ -244,22 +244,33 @@ class NettyGrpcServerTest {
     }
 
     @Test
-    void deadlineExceeded() {
-        greeter.unary = request -> {
-            try {
-                Thread.sleep(2000);
-            } catch (final InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-            return HelloReply.getDefaultInstance();
-        };
-        final PbjNettyServer server = startGreeter();
-        assertThatThrownBy(() -> blockingStub(server)
-                        .withDeadlineAfter(100, TimeUnit.MILLISECONDS)
-                        .sayHello(PBJ))
-                .isInstanceOfSatisfying(
-                        StatusRuntimeException.class,
-                        e -> assertThat(e.getStatus().getCode()).isEqualTo(Status.Code.DEADLINE_EXCEEDED));
+    void deadlineExceeded() throws Exception {
+        // A raw client with grpc-timeout and no deadline of its own, so only the server can end the call.
+        final RecordingMetrics metrics = new RecordingMetrics();
+        final List<TestPipeline> opened = new java.util.concurrent.CopyOnWriteArrayList<>();
+        final ByteService service = new ByteService((method, options, replies) -> {
+            final TestPipeline pipeline = new TestPipeline(bytes -> {}, () -> {});
+            replies.onSubscribe(pipeline.subscription());
+            opened.add(pipeline);
+            return pipeline;
+        });
+        final PbjNettyServer server =
+                servers.start(listener -> listener.service(service), builder -> builder.metrics(metrics));
+        try (RawHttp2Client client = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            final Http2Headers headers =
+                    RawHttp2Client.grpcHeaders("/" + ByteService.FULL_NAME + "/unary", "application/grpc");
+            headers.add("grpc-timeout", "100m");
+            final RawHttp2Client.StreamResult result = client.headers(1, headers, false);
+            client.data(1, RawHttp2Client.grpcFrame(new byte[] {1}), true);
+            result.done.get(5, TimeUnit.SECONDS);
+            assertThat(result.last().get("grpc-status").toString())
+                    .isEqualTo(Integer.toString(GrpcStatus.DEADLINE_EXCEEDED.ordinal()));
+        }
+        assertThat(opened.getFirst().subscriptionCancelled.await(2, TimeUnit.SECONDS))
+                .isTrue();
+        Await.until(
+                Duration.ofSeconds(2),
+                () -> metrics.events.contains("callCompleted:grpc:test.Bytes/unary:DEADLINE_EXCEEDED"));
     }
 
     @Test
@@ -355,15 +366,20 @@ class NettyGrpcServerTest {
         final CompletableFuture<HelloReply> inFlight = CompletableFuture.supplyAsync(
                 () -> GreeterGrpc.newBlockingStub(channel).sayHello(PBJ));
         assertThat(started.await(5, TimeUnit.SECONDS)).isTrue();
-        final long stopStart = System.nanoTime();
-        final CompletableFuture<Void> stopped = CompletableFuture.runAsync(() -> server.stop(Duration.ofSeconds(5)));
-        assertThat(inFlight.get(5, TimeUnit.SECONDS).getMessage()).isEqualTo("drained");
-        assertThatThrownBy(() -> GreeterGrpc.newBlockingStub(channel)
-                        .withDeadlineAfter(2, TimeUnit.SECONDS)
-                        .sayHello(PBJ))
-                .isInstanceOf(StatusRuntimeException.class);
-        stopped.get(10, TimeUnit.SECONDS);
-        assertThat(Duration.ofNanos(System.nanoTime() - stopStart)).isLessThan(Duration.ofSeconds(4));
+        try (RawHttp2Client idle = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            final long stopStart = System.nanoTime();
+            final CompletableFuture<Void> stopped =
+                    CompletableFuture.runAsync(() -> server.stop(Duration.ofSeconds(5)));
+            // Every open connection is told to start no new calls.
+            assertThat(idle.goAway().get(5, TimeUnit.SECONDS)).isEqualTo(Http2Error.NO_ERROR.code());
+            assertThat(inFlight.get(5, TimeUnit.SECONDS).getMessage()).isEqualTo("drained");
+            assertThatThrownBy(() -> GreeterGrpc.newBlockingStub(channel)
+                            .withDeadlineAfter(2, TimeUnit.SECONDS)
+                            .sayHello(PBJ))
+                    .isInstanceOf(StatusRuntimeException.class);
+            stopped.get(10, TimeUnit.SECONDS);
+            assertThat(Duration.ofNanos(System.nanoTime() - stopStart)).isLessThan(Duration.ofSeconds(4));
+        }
     }
 
     @Test
