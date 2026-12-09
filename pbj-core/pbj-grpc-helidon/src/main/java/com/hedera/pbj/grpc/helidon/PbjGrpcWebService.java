@@ -15,6 +15,10 @@ import com.hedera.pbj.grpc.common.Base64ChunkDecoder;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
+import com.hedera.pbj.grpc.common.server.GrpcRequestOptions;
+import com.hedera.pbj.grpc.common.server.GrpcServerHeaders;
+import com.hedera.pbj.grpc.common.server.GrpcTimeout;
+import com.hedera.pbj.grpc.common.server.SerializedRequestPipeline;
 import com.hedera.pbj.grpc.helidon.config.PbjConfig;
 import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
@@ -30,7 +34,6 @@ import io.helidon.common.context.Contexts;
 import io.helidon.common.media.type.MediaType;
 import io.helidon.common.uri.UriEncoding;
 import io.helidon.http.Header;
-import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
 import io.helidon.http.HttpMediaType;
 import io.helidon.http.Status;
@@ -347,8 +350,8 @@ public final class PbjGrpcWebService implements HttpService {
                                     + route.method().name());
                 }
                 decompressor = negotiateDecompressor();
-                outgoingEncoding = GrpcCompression.determineCompressorName(
-                        headerValues(GrpcHeaders.GRPC_ACCEPT_ENCODING), serviceConfig.encoding());
+                outgoingEncoding = GrpcServerHeaders.responseEncoding(
+                        new HelidonRequestHeaders(req.headers()), serviceConfig.encoding());
                 deadline = deadline();
             } catch (final GrpcException e) {
                 route.failedGrpcRequestCounter().increment();
@@ -569,19 +572,7 @@ public final class PbjGrpcWebService implements HttpService {
 
         @NonNull
         private GrpcCompression.Decompressor negotiateDecompressor() {
-            final List<String> encodings = req.headers().contains(GrpcHeaders.GRPC_ENCODING)
-                    ? headerValues(GrpcHeaders.GRPC_ENCODING)
-                    : List.of(GrpcCompression.IDENTITY);
-            try {
-                return GrpcCompression.determineDecompressor(encodings);
-            } catch (final IllegalStateException e) {
-                throw new GrpcException(GrpcStatus.UNIMPLEMENTED, "Unsupported gRPC request encoding", e);
-            }
-        }
-
-        @NonNull
-        private List<String> headerValues(@NonNull final HeaderName name) {
-            return req.headers().contains(name) ? req.headers().get(name).allValues(true) : List.of();
+            return GrpcServerHeaders.requestDecompressor(new HelidonRequestHeaders(req.headers()));
         }
 
         /** Combines the client deadline with server-owned default and maximum lifetimes. */

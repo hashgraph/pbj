@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.hedera.pbj.grpc.helidon;
+package com.hedera.pbj.grpc.common.server;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.util.OptionalLong;
@@ -22,7 +22,7 @@ import java.util.regex.Pattern;
  *             Nanosecond → "n"
  * </pre>
  */
-final class GrpcTimeout {
+public final class GrpcTimeout {
     /** The name of the header carrying the timeout. */
     public static final String HEADER_NAME = "grpc-timeout";
 

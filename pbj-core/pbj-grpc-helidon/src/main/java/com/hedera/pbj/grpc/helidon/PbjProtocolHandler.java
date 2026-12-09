@@ -5,9 +5,6 @@ import static com.hedera.pbj.grpc.helidon.GrpcHeaders.APPLICATION_GRPC_PROTO_TYP
 import static com.hedera.pbj.grpc.helidon.GrpcHeaders.GRPC_ACCEPT_ENCODING;
 import static com.hedera.pbj.grpc.helidon.GrpcHeaders.GRPC_ENCODING;
 import static com.hedera.pbj.grpc.helidon.GrpcHeaders.GRPC_TIMEOUT;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_JSON;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_PROTO;
 import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.INFO;
 import static java.util.Collections.emptyList;
@@ -16,6 +13,11 @@ import static java.util.Objects.requireNonNull;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
+import com.hedera.pbj.grpc.common.server.GrpcRequestOptions;
+import com.hedera.pbj.grpc.common.server.GrpcServerHeaders;
+import com.hedera.pbj.grpc.common.server.GrpcTimeout;
+import com.hedera.pbj.grpc.common.server.SerializedRequestPipeline;
+import com.hedera.pbj.grpc.common.server.UnsupportedContentTypeException;
 import com.hedera.pbj.grpc.helidon.config.PbjConfig;
 import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
@@ -61,7 +63,6 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Collectors;
 
 /**
  * Implementation of gRPC based on PBJ. This class specifically contains the glue logic for bridging
@@ -200,34 +201,20 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
             // See https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
             // In addition, "application/grpc" is interpreted as "application/grpc+proto".
             final var requestHeaders = headers.httpHeaders();
+            final var grpcHeaders = new HelidonRequestHeaders(requestHeaders);
             final var requestContentType = requestHeaders.contentType().orElse(null);
-            final var ct = requestContentType == null ? "" : requestContentType.text();
-            final var contentType =
-                    switch (ct) {
-                        case APPLICATION_GRPC, APPLICATION_GRPC_PROTO -> APPLICATION_GRPC_PROTO;
-                        case APPLICATION_GRPC_JSON -> APPLICATION_GRPC_JSON;
-                        default -> {
-                            if (ct.startsWith(APPLICATION_GRPC)) {
-                                yield ct;
-                            }
-                            throw new HttpException(
-                                    "Unsupported gRPC request content type", Status.UNSUPPORTED_MEDIA_TYPE_415);
-                        }
-                    };
-
-            final var encodings = requestHeaders.contains(GRPC_ENCODING)
-                    ? requestHeaders.get(GRPC_ENCODING).allValues(true)
-                    : List.of(GrpcCompression.IDENTITY);
+            final String contentType;
             try {
-                this.decompressor = GrpcCompression.determineDecompressor(encodings);
-            } catch (IllegalStateException ex) {
-                throw new GrpcException(GrpcStatus.UNIMPLEMENTED, "Unsupported gRPC request encoding", ex);
+                contentType = GrpcServerHeaders.normalizeContentType(
+                        requestContentType == null ? null : requestContentType.text());
+            } catch (final UnsupportedContentTypeException e) {
+                throw new HttpException(e.getMessage(), Status.UNSUPPORTED_MEDIA_TYPE_415);
             }
 
+            this.decompressor = GrpcServerHeaders.requestDecompressor(grpcHeaders);
+
             // Metadata, aka additional GRPC headers, provided by the client with the request.
-            final Map<String, String> metadata = requestHeaders.stream()
-                    .filter(header -> !header.name().toLowerCase().startsWith("grpc-"))
-                    .collect(Collectors.toUnmodifiableMap(Header::name, Header::values));
+            final Map<String, String> metadata = GrpcServerHeaders.metadata(grpcHeaders);
 
             // The client may have sent a "grpc-accept-encoding" header. Note that
             // "grpc-accept-encoding" is not well specified. I am following what I see work with
@@ -242,11 +229,8 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
             //
             // This seems to support the notion that compression can be enabled or disabled
             // irrespective of the grpc-accept-encoding header.
-            this.outgoingEncoding = GrpcCompression.determineCompressorName(
-                    requestHeaders.contains(GRPC_ACCEPT_ENCODING)
-                            ? requestHeaders.get(GRPC_ACCEPT_ENCODING).allValues(true)
-                            : List.of(),
-                    route.serviceConfig().encoding());
+            this.outgoingEncoding = GrpcServerHeaders.responseEncoding(
+                    grpcHeaders, route.serviceConfig().encoding());
             if (LOGGER.isLoggable(DEBUG)) {
                 LOGGER.log(DEBUG, "outgoingEncoding: " + outgoingEncoding);
             }
@@ -264,9 +248,8 @@ final class PbjProtocolHandler implements Http2SubProtocolSelector.SubProtocolHa
             sendResponseHeaders(
                     HeaderValues.create(
                             GRPC_ACCEPT_ENCODING,
-                            route.serviceConfig().acceptEncodings().isEmpty()
-                                    ? GrpcCompression.IDENTITY
-                                    : String.join(",", route.serviceConfig().acceptEncodings())),
+                            GrpcServerHeaders.acceptEncodingHeader(
+                                    route.serviceConfig().acceptEncodings())),
                     requestContentType,
                     emptyList());
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.hedera.pbj.grpc.helidon;
+package com.hedera.pbj.grpc.common.server;
 
 import static java.util.Objects.requireNonNull;
 
@@ -15,7 +15,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * application callback: its terminal signal is delivered after the active callback returns. Applications must
  * cooperate with interruption to make cancellation prompt while executing a request.
  */
-final class SerializedRequestPipeline implements Pipeline<Bytes> {
+public final class SerializedRequestPipeline implements Pipeline<Bytes> {
     private final Pipeline<? super Bytes> delegate;
     private final ReentrantLock deliveryLock = new ReentrantLock();
     private final AtomicReference<Runnable> terminal = new AtomicReference<>();
@@ -24,7 +24,7 @@ final class SerializedRequestPipeline implements Pipeline<Bytes> {
     /** Guarded by {@link #deliveryLock}. */
     private boolean requestEnded;
 
-    SerializedRequestPipeline(final Pipeline<? super Bytes> delegate) {
+    public SerializedRequestPipeline(final Pipeline<? super Bytes> delegate) {
         this.delegate = requireNonNull(delegate);
     }
 
