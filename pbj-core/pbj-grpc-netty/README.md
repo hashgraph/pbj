@@ -54,7 +54,9 @@ server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned thr
   client's verified certificate chain is in `RequestOptions.remoteCertificateChain()`. Files are read and the
   configuration checked when it is built.
 - **Inbound flow control follows the application.** A request message's HTTP/2 window credit is returned only after the
-  application's `onNext` for it returns, so a slow or blocked handler slows the client down instead of buffering.
+  application's `onNext` for it returns, so a slow or blocked handler slows the client down instead of buffering. While no
+  whole message waits for the application, the bytes of a message still arriving are credited at once, so a message
+  larger than the window can arrive.
 - **Outbound backpressure.** When a stream has more than `maxPendingOutboundBytesPerStream` response bytes not yet
   written to the socket, `onNext` on an application thread waits, up to `writeTimeout`; after that the stream is reset
   and the call cancelled. `onNext` on an event loop never waits; the stream is reset if it gets more than twice the

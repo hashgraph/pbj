@@ -8,6 +8,7 @@ import static java.util.Objects.requireNonNull;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
+import com.hedera.pbj.grpc.common.InboundCredit;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics.RejectReason;
@@ -109,8 +110,8 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
     private GrpcCompression.Decompressor decompressor;
     private int requestMessageCount;
 
-    /** Bytes taken by the deframer that are not yet accounted to a message; credited if the request fails. */
-    private long uncreditedBytes;
+    /** When received request bytes are credited to the client's window. */
+    private final InboundCredit credit;
 
     /** Whether the client finished sending. Written by the transport thread, read by the deadline. */
     private volatile boolean halfClosed;
@@ -148,6 +149,7 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
         this.remote = remote;
         this.peerCerts = requireNonNull(peerCerts);
         this.transport = requireNonNull(transport);
+        this.credit = new InboundCredit(transport::messageConsumed);
         this.scheduler = requireNonNull(scheduler);
         this.metrics = requireNonNull(metrics);
         this.executor = requireNonNull(transport.callbackExecutor());
@@ -288,17 +290,14 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
     public void onData(@NonNull final GrpcDeframer.Input data, final boolean endOfStream) {
         if (completed.get() || deframer == null) {
             // Return credit for ignored data, and for any partial message left when the call completed.
-            final long ignored = data.available() + uncreditedBytes;
-            uncreditedBytes = 0;
-            creditBytes(ignored);
+            credit.received(data.available());
+            credit.discardAll();
             return;
         }
-        final int available = data.available();
-        boolean added = false;
+        credit.received(data.available());
         try {
             deframer.add(data);
-            uncreditedBytes += available;
-            added = true;
+            credit.chunkDone();
             if (endOfStream) {
                 if (deframer.isMidMessage()) {
                     throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Truncated gRPC request message");
@@ -311,23 +310,19 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
             }
         } catch (final RuntimeException e) {
             // Credit everything not handed to the application: the failed message, a partial one, unread data.
-            // If the deframer failed, all of this chunk is discarded: the bytes it read and those left unread.
-            final long discarded = uncreditedBytes + (added ? 0 : available);
-            uncreditedBytes = 0;
-            creditBytes(discarded);
+            credit.discardAll();
             failRequest(e);
         }
     }
 
     /**
-     * Receives each complete request message from the deframer, on the transport thread. A message that fails here
-     * stays in {@link #uncreditedBytes} and is credited by {@link #onData}.
+     * Receives each complete request message from the deframer, on the transport thread. A message that fails here is
+     * still part of the chunk, and is credited by {@link #onData}.
      */
     private void onWireMessage(final int compressionFlag, @NonNull final Bytes payload) {
         final int wireBytes = GrpcDeframer.PREFIX_LENGTH + (int) payload.length();
         if (completed.get()) {
-            uncreditedBytes -= wireBytes;
-            transport.messageConsumed(wireBytes);
+            credit.messageHandled(credit.messageAssembled(wireBytes));
             return;
         }
         if (singleRequest && requestMessageCount != 0) {
@@ -338,24 +333,16 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
                 : payload;
         requestMessageCount++;
         // From here the message's credit is returned after the application has handled it.
-        uncreditedBytes -= wireBytes;
+        final int owedCredit = credit.messageAssembled(wireBytes);
         metrics.messageReceived(transportName, route.serviceName(), route.methodName(), wireBytes);
         if (executor == GrpcServiceOptions.DIRECT_EXECUTOR) {
-            deliverMessage(message, wireBytes);
+            deliverMessage(message, owedCredit);
         } else {
-            executor.execute(() -> deliverMessage(message, wireBytes));
+            executor.execute(() -> deliverMessage(message, owedCredit));
         }
     }
 
-    private void creditBytes(long bytes) {
-        while (bytes > 0) {
-            final int chunk = (int) Math.min(bytes, Integer.MAX_VALUE);
-            transport.messageConsumed(chunk);
-            bytes -= chunk;
-        }
-    }
-
-    private void deliverMessage(@NonNull final Bytes message, final int wireBytes) {
+    private void deliverMessage(@NonNull final Bytes message, final int owedCredit) {
         try {
             final Pipeline<? super Bytes> app = pipelines.requests();
             if (app != null && !completed.get()) {
@@ -364,7 +351,7 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
         } catch (final RuntimeException e) {
             failRequest(e);
         } finally {
-            transport.messageConsumed(wireBytes);
+            credit.messageHandled(owedCredit);
         }
     }
 

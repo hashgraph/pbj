@@ -414,6 +414,23 @@ class GrpcClientCallTest {
     }
 
     @Test
+    void bytesOfAPartialReplyAreCreditedAtOnce() {
+        // A reply larger than the flow-control window can only arrive if its bytes are credited before it is whole.
+        final GrpcClientCall<String, String> call = started();
+        call.onHeaders(headers());
+        final byte[] all = concat(frame("first"), frame("second"));
+        call.onData(input(all, 0, 3), false);
+        assertThat(transport.totalConsumed()).isEqualTo(3);
+        call.onData(input(all, 3, 9), false);
+        assertThat(transport.totalConsumed()).isEqualTo(12);
+        call.onData(input(all, 12, all.length - 12), false);
+        call.onTrailers(headers("grpc-status", "0"));
+
+        assertThat(replies.events).containsExactly("next:first", "next:second", "end", "complete");
+        assertThat(transport.totalConsumed()).isEqualTo(all.length);
+    }
+
+    @Test
     void dataEndingStreamWithoutTrailersIsAnError() {
         final GrpcClientCall<String, String> call = started();
         call.onHeaders(headers());

@@ -7,6 +7,7 @@ import static java.util.Objects.requireNonNull;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
+import com.hedera.pbj.grpc.common.InboundCredit;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
 import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
@@ -124,8 +125,8 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
     private final GrpcDeframer deframer;
     private GrpcCompression.Decompressor decompressor;
 
-    /** Bytes taken by the deframer that are not yet accounted to a reply. */
-    private long uncreditedBytes;
+    /** When received reply bytes are credited to the server's window. */
+    private final InboundCredit credit;
 
     /**
      * Create a call. Nothing is sent until {@link #start()}.
@@ -160,6 +161,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
         this.scheduler = requireNonNull(scheduler);
         this.transport = requireNonNull(transport);
         this.executor = requireNonNull(transport.callbackExecutor());
+        this.credit = new InboundCredit(transport::messageConsumed);
         final GrpcCompression.Compressor compressor = GrpcCompression.IDENTITY.equals(config.encoding())
                 ? null
                 : GrpcCompression.getCompressor(config.encoding());
@@ -374,27 +376,23 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
     public void onData(@NonNull final GrpcDeframer.Input data, final boolean endOfStream) {
         if (completed.get()) {
             // Return credit for ignored data, and for any partial reply left when the call ended.
-            final long ignored = data.available() + uncreditedBytes;
-            uncreditedBytes = 0;
-            creditBytes(ignored);
+            credit.received(data.available());
+            credit.discardAll();
             return;
         }
-        final int available = data.available();
+        credit.received(data.available());
         try {
             deframer.add(data);
         } catch (final RuntimeException e) {
             // Credit everything not handed to the application: the failed reply, a partial one, unread data.
-            // Replies completed before the failure were already subtracted and are credited once handled.
-            final long discarded = uncreditedBytes + available;
-            uncreditedBytes = 0;
-            creditBytes(discarded);
+            // Replies completed before the failure are credited once handled.
+            credit.discardAll();
             abort(asGrpcException(e), true);
             return;
         }
-        uncreditedBytes += available;
+        credit.chunkDone();
         if (endOfStream) {
-            creditBytes(uncreditedBytes);
-            uncreditedBytes = 0;
+            credit.discardAll();
             finish(new GrpcException(GrpcStatus.INTERNAL, "Server ended the stream without trailers"));
         }
     }
@@ -407,8 +405,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
      * @param trailers the trailers
      */
     public void onTrailers(@NonNull final GrpcRequestHeaders trailers) {
-        creditBytes(uncreditedBytes);
-        uncreditedBytes = 0;
+        credit.discardAll();
         if (completed.get()) {
             return;
         }
@@ -433,24 +430,15 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
 
     /** Receives each complete reply from the deframer, on the transport thread. */
     private void onWireMessage(final int compressionFlag, @NonNull final Bytes payload) {
-        final int wireBytes = GrpcDeframer.PREFIX_LENGTH + (int) payload.length();
         // From here the reply's credit is returned once it has been handled.
-        uncreditedBytes -= wireBytes;
+        final int owedCredit = credit.messageAssembled(GrpcDeframer.PREFIX_LENGTH + (int) payload.length());
         if (completed.get()) {
-            transport.messageConsumed(wireBytes);
+            credit.messageHandled(owedCredit);
             return;
         }
         transport.messageReceived(payload);
         final GrpcCompression.Decompressor messageDecompressor = decompressor;
-        execute(() -> deliverReply(compressionFlag, payload, messageDecompressor, wireBytes));
-    }
-
-    private void creditBytes(long bytes) {
-        while (bytes > 0) {
-            final int chunk = (int) Math.min(bytes, Integer.MAX_VALUE);
-            transport.messageConsumed(chunk);
-            bytes -= chunk;
-        }
+        execute(() -> deliverReply(compressionFlag, payload, messageDecompressor, owedCredit));
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -460,7 +448,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
             final int compressionFlag,
             @NonNull final Bytes payload,
             @NonNull final GrpcCompression.Decompressor messageDecompressor,
-            final int wireBytes) {
+            final int owedCredit) {
         deliveryLock.lock();
         try {
             if (!aborted) {
@@ -468,7 +456,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
             }
         } finally {
             deliveryLock.unlock();
-            transport.messageConsumed(wireBytes);
+            credit.messageHandled(owedCredit);
         }
         drainTerminal();
     }

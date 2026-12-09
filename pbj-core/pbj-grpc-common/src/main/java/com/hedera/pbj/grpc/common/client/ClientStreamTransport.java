@@ -70,10 +70,11 @@ public interface ClientStreamTransport {
     Executor callbackExecutor();
 
     /**
-     * Return inbound flow-control credit. Called once the application has handled a reply message, and for bytes the
-     * call discards: data arriving after the call ended, and the bytes of a reply that failed. May be called from any
-     * thread. Bytes of a partial message left when the call ends abruptly, by cancel, deadline or a transport error,
-     * are not credited; the stream is gone by then.
+     * Return inbound flow-control credit. Called once the application has handled a reply message, for the bytes of a
+     * partial reply while no whole reply waits (see {@link com.hedera.pbj.grpc.common.InboundCredit}), and for bytes
+     * the call discards: data arriving after the call ended, and the bytes of a reply that failed. May be called from
+     * any thread. Held bytes of a partial reply left when the call ends abruptly, by cancel, deadline or a transport
+     * error, are not credited; the stream is gone by then.
      *
      * @param wireBytes the number of bytes handled, including message prefixes
      */

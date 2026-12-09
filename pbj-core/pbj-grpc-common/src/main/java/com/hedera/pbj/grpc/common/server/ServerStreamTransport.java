@@ -61,9 +61,10 @@ public interface ServerStreamTransport {
     void closeConnection();
 
     /**
-     * Return inbound flow-control credit. Called once the application has handled a request message, and for bytes
-     * the call discards: data arriving after the call completed, and the bytes of a message that failed. Every byte
-     * passed to {@link GrpcServerCall#onData} is credited unless the stream is cancelled. May be called from any
+     * Return inbound flow-control credit. Called once the application has handled a request message, for the bytes of
+     * a partial message while no whole message waits (see {@link com.hedera.pbj.grpc.common.InboundCredit}), and for
+     * bytes the call discards: data arriving after the call completed, and the bytes of a message that failed. Every
+     * byte passed to {@link GrpcServerCall#onData} is credited unless the stream is cancelled. May be called from any
      * thread.
      *
      * @param wireBytes the number of bytes handled, including message prefixes

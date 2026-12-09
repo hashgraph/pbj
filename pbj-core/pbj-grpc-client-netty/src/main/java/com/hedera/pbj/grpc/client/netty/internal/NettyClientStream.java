@@ -48,8 +48,9 @@ import java.util.function.Consumer;
  * wait in {@link #awaitWritable()} while that count is above the limit; the call fails if one waits longer than the
  * write timeout. On any Netty event loop nothing waits; the call fails if the count passes twice the limit.
  *
- * <p>Inbound credit is returned only once the application has handled a reply ({@link #messageConsumed}); credit from
- * other threads is added up and returned by one event loop task.
+ * <p>Inbound credit for a whole reply is returned only once the application has handled it ({@link #messageConsumed});
+ * see {@link com.hedera.pbj.grpc.common.InboundCredit} for the bytes of a partial reply. Credit from other threads is
+ * added up and returned by one event loop task.
  *
  * <p>Transparent re-dispatch: until its request headers are written to the socket, the server has never seen the
  * stream, so if it cannot be opened (the connection got {@code GOAWAY} or closed, or a stream waiting for the server's

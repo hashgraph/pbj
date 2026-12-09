@@ -41,7 +41,8 @@ client.close();                               // cancels open calls, then closes
   connection is lost, `CANCELLED` after `cancel()` or `close()`, and `DEADLINE_EXCEEDED` when the deadline passes.
   `clientEndStreamReceived()` is called when the server ends the call, before `onComplete` or `onError`.
 - **Flow control.** Reply bytes are returned to the server's window only after the pipeline's `onNext` returns, so a
-  slow application slows the server down. `sendRequest` on an application thread waits while more than
+  slow application slows the server down. While no whole reply waits for the application, the bytes of a reply still
+  arriving are credited at once, so a reply larger than the window can arrive. `sendRequest` on an application thread waits while more than
   `maxPendingOutboundBytesPerStream` request bytes (4 MiB) are waiting to be written, up to `writeTimeout`
   (10 seconds); after that the call fails with `UNAVAILABLE`. On an event loop it never waits.
 - **TLS** (JDK provider) negotiates HTTP/2 with ALPN. The server certificate's host name is checked against the

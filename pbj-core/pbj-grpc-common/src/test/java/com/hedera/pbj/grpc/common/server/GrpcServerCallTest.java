@@ -497,6 +497,26 @@ class GrpcServerCallTest {
     }
 
     @Test
+    void bytesOfAPartialRequestAreCreditedAtOnce() {
+        // A request larger than the flow-control window can only arrive if its bytes are credited before it is whole.
+        final GrpcServerCall call = call(MethodType.CLIENT_STREAMING);
+        final List<Integer> consumedDuringOnNext = new ArrayList<>();
+        service.onNext = () -> consumedDuringOnNext.addAll(transport.consumed);
+        call.start();
+        final byte[] all = concat(frame("first"), frame("second"));
+        call.onData(input(java.util.Arrays.copyOfRange(all, 0, 3)), false);
+        assertThat(transport.consumed).containsExactly(3);
+        // The rest of the first message is credited only after the application handled it.
+        call.onData(input(java.util.Arrays.copyOfRange(all, 3, 12)), false);
+        assertThat(consumedDuringOnNext).containsExactly(3);
+        assertThat(transport.totalConsumed()).isEqualTo(12);
+        call.onData(input(java.util.Arrays.copyOfRange(all, 12, all.length)), false);
+
+        assertThat(service.app.events).containsExactly("onNext:first", "onNext:second");
+        assertThat(transport.totalConsumed()).isEqualTo(all.length);
+    }
+
+    @Test
     void metricsCalledForStartAndComplete() {
         final GrpcServerCall call = call(MethodType.UNARY);
         service.onEndStream = responses -> {
