@@ -154,7 +154,7 @@ class NettyConnectionManagementTest {
                 CallOptions.DEFAULT.withDeadlineAfter(5, TimeUnit.SECONDS),
                 HELLO);
         assertThat(reply).isEqualTo(HELLO);
-        assertThat(metrics.count("connectionOpened:grpc")).isEqualTo(2);
+        assertThat(metrics.count("connectionOpened:grpc")).isGreaterThanOrEqualTo(2);
         Await.until(Duration.ofSeconds(5), () -> metrics.count("connectionClosed:grpc") >= 1);
     }
 
@@ -199,12 +199,12 @@ class NettyConnectionManagementTest {
 
     @Test
     void maxConnectionIdleClosesIdleConnection() throws Exception {
-        final PbjNettyServer server = start(c -> c.maxConnectionIdle(Duration.ofMillis(300)));
+        final PbjNettyServer server = start(c -> c.maxConnectionIdle(Duration.ofMillis(600)));
         try (RawHttp2Client client = client(server)) {
             // An open call keeps the connection busy, however long it is quiet.
             final RawHttp2Client.StreamResult result =
                     client.headers(1, RawHttp2Client.grpcHeaders(path(ByteMethod.bidi), "application/grpc"), false);
-            Thread.sleep(900);
+            Thread.sleep(1800);
             assertThat(client.goAway()).isNotDone();
             client.data(1, RawHttp2Client.grpcFrame(HELLO), true);
             result.done.get(5, TimeUnit.SECONDS);

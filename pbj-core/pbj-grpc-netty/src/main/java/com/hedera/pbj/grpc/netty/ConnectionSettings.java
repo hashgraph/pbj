@@ -20,10 +20,11 @@ import java.time.Duration;
  *     false, as grpc-java.
  * @param maxConnectionAge how long a connection may live before it is gracefully closed with {@code GOAWAY}; null
  *     for no limit. Default null, as grpc-java.
- * @param maxConnectionAgeGrace how long calls may continue after {@code maxConnectionAge} before the connection is
- *     forced closed; null for no limit. Default null, as grpc-java.
- * @param maxConnectionIdle how long a connection may have no open calls before it is closed; null for no limit.
- *     Default null, as grpc-java.
+ * @param maxConnectionAgeGrace how long calls may continue after {@code maxConnectionAge} (or after
+ *     {@code maxConnectionIdle}, for a call that opened as the idle drain began) before the connection is forced
+ *     closed; null for no limit. Default null, as grpc-java.
+ * @param maxConnectionIdle how long a connection may have no open calls before it is drained and closed; null for no
+ *     limit. Default null, as grpc-java.
  * @param writeTimeout how long an application thread may wait for a stream to become writable before the stream is
  *     cancelled. Default 10 seconds.
  * @param maxPendingOutboundBytesPerStream the outbound bytes queued for one stream above which application writes

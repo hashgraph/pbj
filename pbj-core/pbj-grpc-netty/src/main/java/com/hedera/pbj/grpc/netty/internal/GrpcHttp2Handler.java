@@ -62,7 +62,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * configured, quiet connections are pinged and closed when the ping goes unanswered ({@link KeepAliveManager}), and
  * connections are drained when too old or idle too long ({@link MaxConnectionAgeHandler}).
  */
-final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2FrameListener {
+final class GrpcHttp2Handler extends Http2ConnectionHandler
+        implements Http2FrameListener, MaxConnectionAgeHandler.Connection {
     private static final System.Logger LOGGER = System.getLogger(GrpcHttp2Handler.class.getName());
 
     /** The protocol name reported to metrics. */
@@ -583,23 +584,23 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
     // -----------------------------------------------------------------------------------------------------------------
     // Used by connection management, on the event loop
 
-    /** The number of open streams. */
-    int openStreams() {
+    @Override
+    public int openStreams() {
         return connection().numActiveStreams();
     }
 
-    /** The id of the last stream the client opened. */
-    int lastStreamCreated() {
+    @Override
+    public int lastStreamCreated() {
         return connection().remote().lastStreamCreated();
     }
 
-    /** Whether the connection is open and no {@code GOAWAY} has been sent, so a drain may start. */
-    boolean isOpenForDrain() {
+    @Override
+    public boolean isOpenForDrain() {
         return ctx.channel().isActive() && !connection().goAwaySent();
     }
 
-    /** Send and flush {@code GOAWAY(NO_ERROR)}. */
-    void sendGoAway(final int lastStreamId, @NonNull final String debugData) {
+    @Override
+    public void sendGoAway(final int lastStreamId, @NonNull final String debugData) {
         goAway(
                 ctx,
                 lastStreamId,
@@ -609,8 +610,8 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
         flushNow();
     }
 
-    /** Send and flush a {@code PING}. */
-    void sendPing(final long data) {
+    @Override
+    public void sendPing(final long data) {
         encoder().writePing(ctx, false, data, ctx.newPromise());
         flushNow();
     }
@@ -621,7 +622,8 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2Fram
      *
      * @param graceMillis how long open streams may continue, or -1 for no limit
      */
-    void closeGracefully(final long graceMillis) {
+    @Override
+    public void closeGracefully(final long graceMillis) {
         gracefulShutdownTimeoutMillis(graceMillis);
         ctx.channel().close();
     }
