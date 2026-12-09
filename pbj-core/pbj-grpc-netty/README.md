@@ -39,8 +39,15 @@ server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned thr
 - **Native gRPC over HTTP/2.** A plaintext listener detects the protocol from the first bytes: the HTTP/2 preface
   (prior knowledge) starts HTTP/2; anything else is HTTP/1.1, where a client may switch to HTTP/2 with
   `Upgrade: h2c`. The upgrade request itself is served as HTTP/2 stream 1, so it may be a gRPC call. A TLS listener
-  (`PbjListener.Builder.tls`) lets ALPN pick `h2` or `http/1.1`. Plain HTTP/1.1 requests are answered with `505` and
-  the connection closed, until HTTP/1.1 is served.
+  (`PbjListener.Builder.tls`) lets ALPN pick `h2` or `http/1.1`. Native gRPC needs HTTP/2; a gRPC request over
+  HTTP/1.1 is answered `505`.
+- **Plain HTTP routes** (`PbjListener.Builder.httpRoute(pathOrPrefix, HttpRouteHandler)`), for health and status
+  endpoints, on HTTP/1.1 and HTTP/2. A path ending in `/*` is a prefix (`/statusz/*` matches `/statusz` and everything
+  below it). The handler gets the method, path (without query string), protocol version and headers, and returns an
+  `HttpRouteResponse` (status, content type, body, and whether to close an HTTP/1.1 connection; ignored on HTTP/2).
+  Handlers may block: they run on the offload pool, never an event loop, even with `CallbackMode.DIRECT`. Unknown
+  paths, and a `GET` of a gRPC method, get `404 text/plain`; a failing handler `500`; a request body over the
+  listener's `maxMessageSizeBytes` `413`. HTTP/1.1 requests on one connection are answered in order.
 - **TLS** (`PbjTlsConfig`, JDK provider). Key and certificate chain from PEM files (PKCS#8 key) or a
   `KeyManagerFactory`; optional protocol and cipher suite lists; client certificates `NONE`, `OPTIONAL` or `REQUIRE`,
   trusted from a PEM file, a `TrustManagerFactory` or the JDK default; handshake timeout (10 seconds by default). A

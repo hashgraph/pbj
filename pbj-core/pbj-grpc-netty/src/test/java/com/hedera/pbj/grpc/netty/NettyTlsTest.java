@@ -260,7 +260,7 @@ class NettyTlsTest {
             s.setSSLParameters(parameters);
         })) {
             assertThat(socket.getApplicationProtocol()).isEqualTo("http/1.1");
-            assertThat(http1Exchange(socket)).startsWith("HTTP/1.1 505");
+            assertThat(http1Exchange(socket)).startsWith("HTTP/1.1 404");
         }
     }
 
@@ -319,7 +319,7 @@ class NettyTlsTest {
     void http1WithoutUpgradeGoesToTheHttp1Handler() throws Exception {
         final PbjNettyServer server = servers.start(listener -> listener.service(greeter));
         try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.port(TestServers.LISTENER))) {
-            assertThat(http1Exchange(socket)).startsWith("HTTP/1.1 505");
+            assertThat(http1Exchange(socket)).startsWith("HTTP/1.1 404");
         }
     }
 
@@ -445,10 +445,15 @@ class NettyTlsTest {
                 .isEqualTo("Hello PBJ");
     }
 
-    /** Send a plain HTTP/1.1 GET and read the whole response, which ends when the server closes. */
+    /**
+     * Send a plain HTTP/1.1 GET of a path with no route, asking to close the connection, and read the whole response,
+     * which ends when the server closes.
+     */
     private static String http1Exchange(final Socket socket) throws IOException {
         socket.setSoTimeout(5000);
-        socket.getOutputStream().write("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n".getBytes(StandardCharsets.US_ASCII));
+        socket.getOutputStream()
+                .write("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                        .getBytes(StandardCharsets.US_ASCII));
         socket.getOutputStream().flush();
         final InputStream in = socket.getInputStream();
         return new String(in.readAllBytes(), StandardCharsets.US_ASCII);

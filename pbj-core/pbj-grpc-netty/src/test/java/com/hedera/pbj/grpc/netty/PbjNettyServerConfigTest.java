@@ -7,6 +7,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
 import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.netty.internal.HttpRouteTable;
 import com.hedera.pbj.grpc.netty.internal.ListenerContext;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
@@ -151,6 +152,8 @@ class PbjNettyServerConfigTest {
         final ListenerContext context = new ListenerContext(
                 PbjListener.builder("x").bind(ADDRESS).build(),
                 router,
+                new HttpRouteTable(Map.of()),
+                listenerExecutor,
                 listenerExecutor,
                 GrpcMetrics.NOOP,
                 ByteBufAllocator.DEFAULT,

@@ -5,16 +5,18 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.netty.internal.HttpRouteTable;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
 /**
- * One bound server socket with its own services and settings. Immutable. A server can have several listeners, for
+ * One bound server socket with its own services, plain HTTP routes and settings. Immutable. A server can have several listeners, for
  * example one plaintext and one TLS port.
  */
 public final class PbjListener {
@@ -27,6 +29,7 @@ public final class PbjListener {
     private final int maxMessageSizeBytes;
     private final PbjTlsConfig tls;
     private final GrpcRouter router;
+    private final HttpRouteTable httpRoutes;
 
     private PbjListener(@NonNull final Builder builder) {
         this.name = builder.name;
@@ -44,6 +47,7 @@ public final class PbjListener {
                     registration.options() != null ? registration.options() : defaultOptions(maxMessageSizeBytes));
         }
         this.router = routes.build();
+        this.httpRoutes = new HttpRouteTable(builder.httpRoutes);
     }
 
     /** Options for a service registered without its own: the defaults, with this listener's message size limit. */
@@ -152,6 +156,12 @@ public final class PbjListener {
         return router;
     }
 
+    /** Get the plain HTTP routes. */
+    @NonNull
+    HttpRouteTable httpRoutes() {
+        return httpRoutes;
+    }
+
     @Override
     public String toString() {
         return "PbjListener[" + name + " " + address + "]";
@@ -164,6 +174,7 @@ public final class PbjListener {
     public static final class Builder {
         private final String name;
         private final List<Registration> services = new ArrayList<>();
+        private final Map<String, HttpRouteHandler> httpRoutes = new LinkedHashMap<>();
         private InetSocketAddress address;
         private CallbackMode callbackMode;
         private Http2Settings http2 = Http2Settings.DEFAULT;
@@ -215,6 +226,33 @@ public final class PbjListener {
         @NonNull
         public Builder service(@NonNull final ServiceInterface service, @NonNull final GrpcServiceOptions options) {
             services.add(new Registration(requireNonNull(service, "service"), requireNonNull(options, "options")));
+            return this;
+        }
+
+        /**
+         * Add a plain HTTP route, for example a health or status endpoint, served on HTTP/1.1 and HTTP/2 for any
+         * method. A path ending in {@code /*} is a prefix: {@code /statusz/*} matches {@code /statusz} and every path
+         * below it, and the longest matching prefix wins over shorter ones; an exact path wins over any prefix. Paths
+         * are matched without their query string. Requests that match no route are answered {@code 404}; a
+         * {@code GET} of a gRPC method path is too. Handlers run on the offload pool, never an event loop, so they may
+         * block: on the listener's or server's offload executor, or the server's own pool if callbacks are
+         * {@link CallbackMode#DIRECT}.
+         *
+         * @param pathOrPrefix the path, or a prefix ending in {@code /*}; must start with {@code /}
+         * @param handler the handler
+         * @return this builder
+         * @throws IllegalArgumentException if the path does not start with {@code /}, or already has a route
+         */
+        @NonNull
+        public Builder httpRoute(@NonNull final String pathOrPrefix, @NonNull final HttpRouteHandler handler) {
+            requireNonNull(pathOrPrefix, "pathOrPrefix");
+            requireNonNull(handler, "handler");
+            if (!pathOrPrefix.startsWith("/")) {
+                throw new IllegalArgumentException("HTTP route must start with '/': " + pathOrPrefix);
+            }
+            if (httpRoutes.putIfAbsent(pathOrPrefix, handler) != null) {
+                throw new IllegalArgumentException("duplicate HTTP route " + pathOrPrefix);
+            }
             return this;
         }
 

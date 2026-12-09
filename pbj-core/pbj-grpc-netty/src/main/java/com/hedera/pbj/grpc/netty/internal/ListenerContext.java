@@ -20,9 +20,11 @@ import java.util.concurrent.Executor;
  *
  * @param listener the listener configuration
  * @param router the gRPC routes of the listener's services
+ * @param httpRoutes the listener's plain HTTP routes
  * @param callbackExecutor the executor for application callbacks of services without their own executor:
  *     {@link GrpcServiceOptions#DIRECT_EXECUTOR} for direct mode, otherwise an executor to serialize each stream's
  *     callbacks onto
+ * @param routeExecutor where plain HTTP route handlers run; never an event loop, as handlers may block
  * @param metrics the server's metrics listener
  * @param allocator the server's buffer allocator
  * @param tls the TLS setup of a TLS listener, or null for plaintext
@@ -30,7 +32,9 @@ import java.util.concurrent.Executor;
 public record ListenerContext(
         @NonNull PbjListener listener,
         @NonNull GrpcRouter router,
+        @NonNull HttpRouteTable httpRoutes,
         @NonNull Executor callbackExecutor,
+        @NonNull Executor routeExecutor,
         @NonNull GrpcMetrics metrics,
         @NonNull ByteBufAllocator allocator,
         @Nullable Tls tls) {
@@ -53,7 +57,9 @@ public record ListenerContext(
     public ListenerContext {
         requireNonNull(listener, "listener");
         requireNonNull(router, "router");
+        requireNonNull(httpRoutes, "httpRoutes");
         requireNonNull(callbackExecutor, "callbackExecutor");
+        requireNonNull(routeExecutor, "routeExecutor");
         requireNonNull(metrics, "metrics");
         requireNonNull(allocator, "allocator");
     }

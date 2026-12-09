@@ -29,9 +29,8 @@ final class NettyHeaders implements GrpcRequestHeaders {
     static final AsciiString GRPC_MESSAGE = AsciiString.cached(GrpcHeaderNames.GRPC_MESSAGE);
     static final AsciiString POST = AsciiString.cached("POST");
     static final AsciiString STATUS_OK = AsciiString.cached("200");
-    static final AsciiString STATUS_NOT_FOUND = AsciiString.cached("404");
     static final AsciiString APPLICATION_GRPC = AsciiString.cached("application/grpc");
-    static final AsciiString TEXT_PLAIN = AsciiString.cached("text/plain; charset=utf-8");
+    static final AsciiString CONTENT_LENGTH = AsciiString.cached("content-length");
 
     /** The {@code grpc-status} value of each status, indexed by code. */
     private static final AsciiString[] STATUS_CODES = new AsciiString[GrpcStatus.values().length];

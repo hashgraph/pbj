@@ -11,6 +11,8 @@ import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServerCall;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.netty.ConnectionSettings;
+import com.hedera.pbj.grpc.netty.HttpRouteRequest;
+import com.hedera.pbj.grpc.netty.HttpRouteResponse;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import io.netty.buffer.ByteBuf;
@@ -39,11 +41,11 @@ import io.netty.handler.codec.http2.Http2Settings;
 import io.netty.handler.codec.http2.Http2Stream;
 import io.netty.handler.codec.http2.HttpConversionUtil;
 import io.netty.handler.ssl.SslHandler;
+import io.netty.util.AsciiString;
 import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
 import java.net.SocketAddress;
-import java.nio.charset.StandardCharsets;
 import java.security.cert.Certificate;
 import java.util.Optional;
 import java.util.Queue;
@@ -55,8 +57,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
 /**
- * Serves native gRPC on one HTTP/2 connection. Routes each request stream to a {@link GrpcServerCall} backed by a
- * {@link NettyServerStream}, feeds it request data and cancellation, and writes its responses.
+ * Serves native gRPC and plain HTTP routes on one HTTP/2 connection. Each request stream is classified
+ * ({@link RequestClassifier}). A gRPC request goes to a {@link GrpcServerCall} backed by a {@link NettyServerStream},
+ * which gets request data and cancellation, and writes its responses. A plain HTTP request is answered by its route
+ * ({@link HttpRouteTable}) once its body has ended; the body is only counted, and one over the listener's
+ * {@code maxMessageSizeBytes} is answered {@code 413}.
  *
  * <p>All Netty state is touched only on the connection's event loop. Writes from other threads go on a queue that
  * one event loop task drains in order, with one flush per drain. Writes on the event loop run at once, unless writes
@@ -76,13 +81,18 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
     /** The protocol name reported to metrics. */
     static final String TRANSPORT = "grpc";
 
-    private static final byte[] NOT_FOUND_BODY = "Not Found".getBytes(StandardCharsets.UTF_8);
+    /** The protocol version route handlers see. */
+    private static final String HTTP2_VERSION = "HTTP/2.0";
+
+    private static final AsciiString HEAD = AsciiString.cached("HEAD");
 
     /** The payload of server keepalive pings. */
     static final long KEEPALIVE_PING_DATA = 0xDEADL;
 
     private final ListenerContext listener;
     private final Http2Connection.PropertyKey streamKey;
+    private final Http2Connection.PropertyKey routeKey;
+    private final long maxRouteBodyBytes;
     private final ByteBufInput input = new ByteBufInput();
     private final int connectionWindowSize;
     private final long maxPendingOutboundBytes;
@@ -138,6 +148,8 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         super(decoder, encoder, initialSettings);
         this.listener = context;
         this.streamKey = connection().newKey();
+        this.routeKey = connection().newKey();
+        this.maxRouteBodyBytes = context.listener().maxMessageSizeBytes();
         this.connectionWindowSize = context.listener().http2().connectionWindowSize();
         final ConnectionSettings connectionSettings = context.listener().connection();
         this.connectionSettings = connectionSettings;
@@ -347,10 +359,23 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
             }
             return;
         }
-        if (!NettyHeaders.POST.contentEquals(headers.method())) {
-            notFound(streamId);
+        final RouteExchange exchange = stream.getProperty(routeKey);
+        if (exchange != null) {
+            // Request trailers, which end a plain HTTP request.
+            onRouteData(streamId, exchange, 0, endOfStream);
             return;
         }
+        switch (RequestClassifier.classify(
+                headers.method(), headers.path(), headers.get(NettyHeaders.CONTENT_TYPE), listener.router())) {
+            case GRPC -> startCall(stream, headers, endOfStream);
+            case HTTP_ROUTE -> startRoute(stream, headers, endOfStream);
+        }
+    }
+
+    /** Start a gRPC call on a new stream. */
+    private void startCall(
+            @NonNull final Http2Stream stream, @NonNull final Http2Headers headers, final boolean endOfStream) {
+        final int streamId = stream.id();
         final CharSequence path = headers.path();
         final GrpcRouter.Route route = path == null ? null : listener.router().lookup(path);
         if (route == null) {
@@ -388,6 +413,83 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         }
     }
 
+    /** Start a plain HTTP request on a new stream; it is answered once its body ends. */
+    private void startRoute(
+            @NonNull final Http2Stream stream, @NonNull final Http2Headers headers, final boolean endOfStream) {
+        final CharSequence method = headers.method();
+        final CharSequence path = headers.path();
+        final RouteExchange exchange = new RouteExchange(
+                new HttpRouteRequest(
+                        method == null ? "" : method.toString(),
+                        path == null ? "" : HttpRouteTable.pathOf(path),
+                        HTTP2_VERSION,
+                        new NettyHeaders(headers)),
+                HEAD.contentEquals(method));
+        if (endOfStream) {
+            answerRoute(stream.id(), exchange);
+        } else {
+            stream.setProperty(routeKey, exchange);
+        }
+    }
+
+    /** Count a plain HTTP request's body bytes, and answer it when the body ends, or as soon as it is too large. */
+    private void onRouteData(
+            final int streamId, @NonNull final RouteExchange exchange, final int bytes, final boolean endOfStream) {
+        if (exchange.answered) {
+            return;
+        }
+        exchange.bodyBytes += bytes;
+        if (exchange.bodyBytes > maxRouteBodyBytes) {
+            exchange.answered = true;
+            writeRouteResponse(streamId, exchange.head, HttpRouteTable.PAYLOAD_TOO_LARGE);
+            requestFlush();
+        } else if (endOfStream) {
+            answerRoute(streamId, exchange);
+        }
+    }
+
+    /** Run a plain HTTP request's route handler off the event loop, then write its response on the event loop. */
+    private void answerRoute(final int streamId, @NonNull final RouteExchange exchange) {
+        exchange.answered = true;
+        listener.httpRoutes()
+                .dispatch(
+                        exchange.request,
+                        listener.routeExecutor(),
+                        response -> write(new Write() {
+                            @Override
+                            public void run() {
+                                final Http2Stream stream = connection().stream(streamId);
+                                // The client may have reset the stream, or the connection closed, meanwhile.
+                                if (stream != null
+                                        && (stream.state() == Http2Stream.State.OPEN
+                                                || stream.state() == Http2Stream.State.HALF_CLOSED_REMOTE)) {
+                                    writeRouteResponse(streamId, exchange.head, response);
+                                }
+                            }
+
+                            @Override
+                            public void abort() {
+                                // Nothing to release: the response body is a byte array.
+                            }
+                        }));
+    }
+
+    /** Write a plain HTTP response, ending the stream. Connection headers do not exist in HTTP/2. Event loop only. */
+    private void writeRouteResponse(final int streamId, final boolean head, @NonNull final HttpRouteResponse response) {
+        final byte[] body = response.body();
+        final Http2Headers headers = new DefaultHttp2Headers(false, 3)
+                .status(AsciiString.of(Integer.toString(response.status())))
+                .setInt(NettyHeaders.CONTENT_LENGTH, body.length);
+        if (response.contentType() != null) {
+            headers.set(NettyHeaders.CONTENT_TYPE, response.contentType());
+        }
+        final boolean noBody = head || body.length == 0;
+        writeHeaders(streamId, headers, noBody);
+        if (!noBody) {
+            encoder().writeData(ctx, streamId, Unpooled.wrappedBuffer(body), 0, true, ctx.newPromise());
+        }
+    }
+
     @Override
     public void onHeadersRead(
             final ChannelHandlerContext context,
@@ -411,6 +513,10 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         final Http2Stream stream = connection().stream(streamId);
         final NettyServerStream serverStream = stream == null ? null : stream.getProperty(streamKey);
         if (serverStream == null) {
+            final RouteExchange exchange = stream == null ? null : stream.getProperty(routeKey);
+            if (exchange != null) {
+                onRouteData(streamId, exchange, data.readableBytes(), endOfStream);
+            }
             return data.readableBytes() + padding;
         }
         try {
@@ -713,14 +819,21 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                 : new SerialExecutor(executor, eventLoop, onSaturated);
     }
 
-    /** Answer a non-POST request with 404 {@code text/plain}. */
-    private void notFound(final int streamId) {
-        final Http2Headers headers = new DefaultHttp2Headers(false, 2)
-                .status(NettyHeaders.STATUS_NOT_FOUND)
-                .add(NettyHeaders.CONTENT_TYPE, NettyHeaders.TEXT_PLAIN);
-        writeHeaders(streamId, headers, false);
-        encoder().writeData(ctx, streamId, Unpooled.wrappedBuffer(NOT_FOUND_BODY), 0, true, ctx.newPromise());
-        LOGGER.log(DEBUG, "Not found: non-POST request on stream {0}", streamId);
+    /** A plain HTTP request on a stream. Event loop only. */
+    private static final class RouteExchange {
+        private final HttpRouteRequest request;
+        private final boolean head;
+
+        /** The request body bytes received so far. */
+        private long bodyBytes;
+
+        /** Whether the request has been handed to its route, or answered. */
+        private boolean answered;
+
+        RouteExchange(@NonNull final HttpRouteRequest request, final boolean head) {
+            this.request = request;
+            this.head = head;
+        }
     }
 
     /** Builds a {@link GrpcHttp2Handler} with a listener's HTTP/2 settings. */

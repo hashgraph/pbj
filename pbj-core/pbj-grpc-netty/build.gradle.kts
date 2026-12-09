@@ -14,6 +14,7 @@ testModuleInfo {
     requires("io.grpc.netty")
     requires("io.grpc.protobuf")
     requires("io.grpc.stub")
+    requires("java.net.http")
     requires("org.assertj.core")
     requires("org.junit.jupiter.api")
     requiresStatic("java.annotation")

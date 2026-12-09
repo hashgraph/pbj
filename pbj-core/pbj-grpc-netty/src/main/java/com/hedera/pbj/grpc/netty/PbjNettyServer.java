@@ -207,10 +207,14 @@ public final class PbjNettyServer {
     private ServerBootstrap bootstrap(@NonNull final PbjListener listener) {
         final SocketSettings socket = listener.socket();
         final PbjTlsConfig tls = listener.tls();
+        final Executor callbacks = callbackExecutor(listener);
         final ListenerContext context = new ListenerContext(
                 listener,
                 listener.router(),
-                callbackExecutor(listener),
+                listener.httpRoutes(),
+                callbacks,
+                // Route handlers may block, so they never run on an event loop.
+                callbacks == GrpcServiceOptions.DIRECT_EXECUTOR ? offloadPool : callbacks,
                 metrics,
                 allocator,
                 tls == null ? null : new ListenerContext.Tls(tls.sslContext(), tls.handshakeTimeout()));
@@ -252,6 +256,15 @@ public final class PbjNettyServer {
         connectionMetrics.connectionOpened(METRICS_TRANSPORT);
         channel.closeFuture().addListener(_ -> connectionMetrics.connectionClosed(METRICS_TRANSPORT));
         ServerConnections.init(channel, context);
+    }
+
+    /**
+     * Get the number of open connections on every listener.
+     *
+     * @return the open connection count
+     */
+    int openConnections() {
+        return connections.size();
     }
 
     /**
