@@ -9,7 +9,10 @@ package com.hedera.pbj.grpc.netty;
  * example with {@code --add-modules io.netty.transport.classes.epoll}.
  */
 public enum NettyTransport {
-    /** Pick the best available transport, in the order {@link #IO_URING}, {@link #EPOLL}, {@link #KQUEUE}, {@link #NIO}. */
+    /**
+     * Pick the best available transport, in the order {@link #IO_URING}, {@link #EPOLL}, {@link #KQUEUE},
+     * {@link #NIO}.
+     */
     AUTO,
     /** Java NIO. Always available. */
     NIO,

@@ -22,6 +22,9 @@ public final class OffloadExecutor implements Executor {
     /** How long an idle thread waits for work before it retires. */
     private static final long KEEP_ALIVE_SECONDS = 60;
 
+    /** Submitted only to start a thread, which then takes queued tasks. */
+    private static final Runnable NO_OP = () -> {};
+
     private final ThreadPoolExecutor pool;
 
     /**
@@ -31,18 +34,34 @@ public final class OffloadExecutor implements Executor {
      * @param onSaturated called, on the submitting thread, each time a task is queued because every thread is busy
      */
     public OffloadExecutor(final int maxThreads, @NonNull final Runnable onSaturated) {
+        this(maxThreads, TimeUnit.SECONDS.toNanos(KEEP_ALIVE_SECONDS), onSaturated);
+    }
+
+    /**
+     * Create a pool with a given idle time before threads retire.
+     *
+     * @param maxThreads the most threads
+     * @param keepAliveNanos how long an idle thread waits for work before it retires
+     * @param onSaturated called, on the submitting thread, each time a task is queued because every thread is busy
+     */
+    OffloadExecutor(final int maxThreads, final long keepAliveNanos, @NonNull final Runnable onSaturated) {
         if (maxThreads <= 0) {
             throw new IllegalArgumentException("maxThreads must be positive");
         }
         requireNonNull(onSaturated, "onSaturated");
         final HandOffQueue queue = new HandOffQueue();
         this.pool = new ThreadPoolExecutor(
-                0, maxThreads, KEEP_ALIVE_SECONDS, TimeUnit.SECONDS, queue, new NamedDaemonThreads(), (task, pool) -> {
+                0, maxThreads, keepAliveNanos, TimeUnit.NANOSECONDS, queue, new NamedDaemonThreads(), (task, pool) -> {
                     if (pool.isShutdown()) {
                         throw new RejectedExecutionException("pbj-grpc offload pool is shut down");
                     }
                     onSaturated.run();
                     queue.enqueue(task);
+                    // Every thread may have retired between the rejection and the enqueue, which would strand the
+                    // task. Start a thread to pick it up.
+                    if (pool.getPoolSize() == 0) {
+                        pool.execute(NO_OP);
+                    }
                 });
     }
 

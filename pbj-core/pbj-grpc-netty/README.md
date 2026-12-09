@@ -34,4 +34,20 @@ server.stop(Duration.ofSeconds(5));   // unbind, drain, close, release owned thr
   your executor; `DIRECT` runs them on the event loop (the application must never block). A service's own
   `GrpcServiceOptions.executor()` overrides the listener's mode, which overrides the server's.
 
+## Protocol, flow control and cancellation
+
+- **Native gRPC over HTTP/2.** Plaintext listeners serve HTTP/2 with prior knowledge. Anything else is answered with
+  HTTP/1.1 `505` and closed, until HTTP/1.1, h2c upgrade and TLS are added.
+- **Inbound flow control follows the application.** A request message's HTTP/2 window credit is returned only after the
+  application's `onNext` for it returns, so a slow or blocked handler slows the client down instead of buffering.
+- **Outbound backpressure.** When a stream has more than `maxPendingOutboundBytesPerStream` response bytes not yet
+  written to the socket, `onNext` on an application thread waits, up to `writeTimeout`; after that the stream is reset
+  and the call cancelled. `onNext` on an event loop never waits; the stream is reset if it gets more than twice the
+  limit behind.
+- **Cancellation reaches the application.** A client reset, a closed connection or a `GOAWAY` covering the stream
+  cancels the call: the application's response `Flow.Subscription` is cancelled and, if the client was still sending,
+  its request pipeline gets `onError(GrpcException(CANCELLED))`. A reset affects only its own stream.
+- **Graceful stop.** `stop(grace)` sends `GOAWAY` on every connection, lets open calls finish for up to `grace`, then
+  closes what is left.
+
 All settings and their defaults are documented in the javadoc of the settings records.

@@ -89,4 +89,25 @@ class OffloadExecutorTest {
             Thread.currentThread().interrupt();
         }
     }
+
+    /**
+     * Threads that retire while a task is being queued past the cap must not strand it. A tiny keep-alive makes the
+     * only thread retire constantly, racing every queued task.
+     */
+    @Test
+    void queuedTaskRunsWhenThreadsRetire() throws Exception {
+        final OffloadExecutor pool = new OffloadExecutor(1, TimeUnit.MICROSECONDS.toNanos(1), () -> {});
+        try {
+            for (int i = 0; i < 20_000; i++) {
+                final CountDownLatch done = new CountDownLatch(2);
+                pool.execute(done::countDown);
+                pool.execute(done::countDown);
+                assertThat(done.await(5, TimeUnit.SECONDS))
+                        .as("iteration %d", i)
+                        .isTrue();
+            }
+        } finally {
+            pool.shutdown(Duration.ofSeconds(1));
+        }
+    }
 }

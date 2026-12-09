@@ -8,17 +8,16 @@ import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.netty.internal.ConnectionLimiter;
 import com.hedera.pbj.grpc.netty.internal.ListenerContext;
 import com.hedera.pbj.grpc.netty.internal.OffloadExecutor;
+import com.hedera.pbj.grpc.netty.internal.ServerConnections;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelHandlerContext;
-import io.netty.channel.ChannelInboundHandlerAdapter;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.ChannelOption;
 import io.netty.channel.WriteBufferWaterMark;
-import io.netty.util.ReferenceCountUtil;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.net.InetSocketAddress;
@@ -50,7 +49,7 @@ import java.util.concurrent.TimeUnit;
  * <p>A server is started at most once. After {@link #stop} or a failed {@link #start}, build a new one.
  */
 public final class PbjNettyServer {
-    /** The protocol name reported to {@link GrpcMetrics} for offload pool saturation. */
+    /** The protocol name reported to {@link GrpcMetrics} for connections and offload pool saturation. */
     private static final String METRICS_TRANSPORT = "grpc";
 
     /** The lifecycle states of a server. */
@@ -155,8 +154,9 @@ public final class PbjNettyServer {
     }
 
     /**
-     * Stop the server: unbind every listener, let open connections finish for up to {@code grace}, then close the
-     * rest, and shut down the offload pool and owned event loops. Shared event loops are left running. Does nothing
+     * Stop the server: unbind every listener, send {@code GOAWAY} on every open connection so clients start no new
+     * calls, let open calls finish for up to {@code grace}, then close the rest (cancelling their calls), and shut
+     * down the offload pool and owned event loops. Shared event loops are left running. Does nothing
      * if already stopped. Must not be called from an event loop thread.
      *
      * @param grace the longest time to wait for open connections and callbacks to finish
@@ -177,11 +177,18 @@ public final class PbjNettyServer {
             channel.close().awaitUninterruptibly();
         }
         serverChannels = Map.of();
-        for (final Channel connection : Set.copyOf(connections)) {
+        // GOAWAY every connection so clients stop starting calls, then let open calls finish within the grace.
+        final Set<Channel> open = Set.copyOf(connections);
+        for (final Channel connection : open) {
+            ServerConnections.closeGracefully(connection, remainingMillis(deadline));
+        }
+        for (final Channel connection : open) {
             connection.closeFuture().awaitUninterruptibly(remainingMillis(deadline));
         }
         for (final Channel connection : new HashSet<>(connections)) {
-            connection.close().awaitUninterruptibly();
+            // Close the socket itself, skipping the graceful HTTP/2 close.
+            final ChannelHandlerContext first = connection.pipeline().firstContext();
+            (first != null ? first.close() : connection.close()).awaitUninterruptibly();
         }
         if (offloadPool != null) {
             offloadPool.shutdown(Duration.ofMillis(remainingMillis(deadline)));
@@ -235,8 +242,10 @@ public final class PbjNettyServer {
 
     /** Build the pipeline of an admitted connection. */
     private static void initConnection(@NonNull final Channel channel, @NonNull final ListenerContext context) {
-        // No protocol is served yet: close a connection as soon as it sends anything.
-        channel.pipeline().addLast(new CloseOnReadHandler());
+        final GrpcMetrics connectionMetrics = context.metrics();
+        connectionMetrics.connectionOpened(METRICS_TRANSPORT);
+        channel.closeFuture().addListener(_ -> connectionMetrics.connectionClosed(METRICS_TRANSPORT));
+        ServerConnections.init(channel, context);
     }
 
     /**
@@ -259,15 +268,6 @@ public final class PbjNettyServer {
             return new UncheckedIOException(message, io);
         }
         return new UncheckedIOException(new IOException(message, cause));
-    }
-
-    /** Releases anything read and closes the connection. */
-    private static final class CloseOnReadHandler extends ChannelInboundHandlerAdapter {
-        @Override
-        public void channelRead(final ChannelHandlerContext ctx, final Object msg) {
-            ReferenceCountUtil.release(msg);
-            ctx.close();
-        }
     }
 
     /** Builds a {@link PbjNettyServer}. */

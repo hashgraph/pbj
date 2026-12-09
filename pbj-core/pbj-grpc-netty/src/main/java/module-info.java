@@ -5,6 +5,8 @@ module com.hedera.pbj.grpc.netty {
     requires transitive com.hedera.pbj.runtime;
     requires transitive io.netty.buffer;
     requires transitive io.netty.transport;
+    requires io.netty.codec.http2;
+    requires io.netty.codec;
     requires io.netty.common;
     requires static transitive com.github.spotbugs.annotations;
     requires static io.netty.transport.classes.epoll;

@@ -1,0 +1,517 @@
+// SPDX-License-Identifier: Apache-2.0
+package com.hedera.pbj.grpc.netty.internal;
+
+import static java.lang.System.Logger.Level.DEBUG;
+import static java.lang.System.Logger.Level.WARNING;
+import static java.util.Objects.requireNonNull;
+
+import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
+import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
+import com.hedera.pbj.grpc.common.server.GrpcRouter;
+import com.hedera.pbj.grpc.common.server.GrpcServerCall;
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.netty.ConnectionSettings;
+import com.hedera.pbj.runtime.grpc.GrpcStatus;
+import edu.umd.cs.findbugs.annotations.NonNull;
+import io.netty.buffer.ByteBuf;
+import io.netty.buffer.ByteBufAllocator;
+import io.netty.buffer.Unpooled;
+import io.netty.channel.ChannelHandlerContext;
+import io.netty.channel.ChannelPromise;
+import io.netty.handler.codec.http2.AbstractHttp2ConnectionHandlerBuilder;
+import io.netty.handler.codec.http2.DefaultHttp2Headers;
+import io.netty.handler.codec.http2.Http2CodecUtil;
+import io.netty.handler.codec.http2.Http2Connection;
+import io.netty.handler.codec.http2.Http2ConnectionAdapter;
+import io.netty.handler.codec.http2.Http2ConnectionDecoder;
+import io.netty.handler.codec.http2.Http2ConnectionEncoder;
+import io.netty.handler.codec.http2.Http2ConnectionHandler;
+import io.netty.handler.codec.http2.Http2Error;
+import io.netty.handler.codec.http2.Http2Exception;
+import io.netty.handler.codec.http2.Http2Flags;
+import io.netty.handler.codec.http2.Http2FrameListener;
+import io.netty.handler.codec.http2.Http2Headers;
+import io.netty.handler.codec.http2.Http2Settings;
+import io.netty.handler.codec.http2.Http2Stream;
+import io.netty.util.concurrent.EventExecutor;
+import io.netty.util.concurrent.ScheduledFuture;
+import java.io.IOException;
+import java.net.SocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.util.Optional;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.Executor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * Serves native gRPC on one HTTP/2 connection. Routes each request stream to a {@link GrpcServerCall} backed by a
+ * {@link NettyServerStream}, feeds it request data and cancellation, and writes its responses.
+ *
+ * <p>All Netty state is touched only on the connection's event loop. Writes from other threads go on a queue that
+ * one event loop task drains in order, with one flush per drain. Writes on the event loop run at once, unless writes
+ * are queued, and are flushed at the end of the read batch or by one flush task.
+ *
+ * <p>Inbound flow control follows the application: request bytes are not returned to the client's window when read,
+ * only when the call reports them consumed.
+ */
+final class GrpcHttp2Handler extends Http2ConnectionHandler implements Http2FrameListener {
+    private static final System.Logger LOGGER = System.getLogger(GrpcHttp2Handler.class.getName());
+
+    /** The protocol name reported to metrics. */
+    static final String TRANSPORT = "grpc";
+
+    private static final byte[] NOT_FOUND_BODY = "Not Found".getBytes(StandardCharsets.UTF_8);
+
+    private final ListenerContext listener;
+    private final Http2Connection.PropertyKey streamKey;
+    private final ByteBufInput input = new ByteBufInput();
+    private final int connectionWindowSize;
+    private final long maxPendingOutboundBytes;
+    private final long writeTimeoutNanos;
+    private final Runnable onSaturated;
+
+    /** Writes from other threads, drained in order on the event loop. */
+    private final Queue<Runnable> writes = new ConcurrentLinkedQueue<>();
+
+    private final AtomicBoolean drainScheduled = new AtomicBoolean();
+    private final Runnable drainTask = this::drainScheduledWrites;
+    private final Runnable flushTask = this::flushScheduled;
+
+    private ChannelHandlerContext ctx;
+    private EventExecutor eventLoop;
+    private SocketAddress remoteAddress;
+    private DeadlineScheduler deadlines;
+
+    /** Whether the event loop is in a read batch, which is flushed when it completes. Event loop only. */
+    private boolean inRead;
+
+    /** Whether a flush task is scheduled. Event loop only. */
+    private boolean flushScheduled;
+
+    private GrpcHttp2Handler(
+            @NonNull final Http2ConnectionDecoder decoder,
+            @NonNull final Http2ConnectionEncoder encoder,
+            @NonNull final Http2Settings initialSettings,
+            @NonNull final ListenerContext context) {
+        super(decoder, encoder, initialSettings);
+        this.listener = context;
+        this.streamKey = connection().newKey();
+        this.connectionWindowSize = context.listener().http2().connectionWindowSize();
+        final ConnectionSettings connectionSettings = context.listener().connection();
+        this.maxPendingOutboundBytes = connectionSettings.maxPendingOutboundBytesPerStream();
+        this.writeTimeoutNanos = connectionSettings.writeTimeout().toNanos();
+        final GrpcMetrics metrics = context.metrics();
+        this.onSaturated = () -> metrics.executorSaturated(TRANSPORT);
+        connection().addListener(new Http2ConnectionAdapter() {
+            @Override
+            public void onStreamClosed(final Http2Stream stream) {
+                final NettyServerStream serverStream = stream.getProperty(streamKey);
+                if (serverStream != null) {
+                    serverStream.onClosed();
+                }
+            }
+        });
+    }
+
+    /**
+     * Create the handler for a new connection on a listener.
+     *
+     * @param context the listener
+     * @return a new handler
+     */
+    @NonNull
+    static GrpcHttp2Handler create(@NonNull final ListenerContext context) {
+        return new Builder(requireNonNull(context)).build();
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Channel events
+
+    @Override
+    public void handlerAdded(final ChannelHandlerContext context) throws Exception {
+        this.ctx = context;
+        this.eventLoop = context.executor();
+        this.remoteAddress = context.channel().remoteAddress();
+        this.deadlines = (delayNanos, task) -> {
+            final ScheduledFuture<?> future = eventLoop.schedule(task, delayNanos, TimeUnit.NANOSECONDS);
+            return () -> future.cancel(false);
+        };
+        super.handlerAdded(context);
+        // The connection window starts at the HTTP/2 default; raise it to the configured size.
+        final int increment = connectionWindowSize - Http2CodecUtil.DEFAULT_WINDOW_SIZE;
+        if (increment > 0) {
+            final Http2Stream connectionStream = connection().connectionStream();
+            connection().local().flowController().incrementWindowSize(connectionStream, increment);
+        }
+        flush(context);
+    }
+
+    @Override
+    public void channelRead(final ChannelHandlerContext context, final Object msg) throws Exception {
+        inRead = true;
+        super.channelRead(context, msg);
+    }
+
+    @Override
+    public void channelReadComplete(final ChannelHandlerContext context) throws Exception {
+        inRead = false;
+        // Flushes everything written during the read batch.
+        super.channelReadComplete(context);
+    }
+
+    @Override
+    public void exceptionCaught(final ChannelHandlerContext context, final Throwable cause) throws Exception {
+        if (Http2CodecUtil.getEmbeddedHttp2Exception(cause) != null) {
+            super.exceptionCaught(context, cause);
+        } else if (cause instanceof IOException) {
+            // The peer went away, for example with a TCP reset. Closing cancels every open call.
+            LOGGER.log(DEBUG, "Closing gRPC connection after I/O error", cause);
+            context.close();
+        } else {
+            LOGGER.log(WARNING, "Closing gRPC connection after unexpected error", cause);
+            onError(context, false, cause);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Inbound frames
+
+    @Override
+    public void onHeadersRead(
+            final ChannelHandlerContext context,
+            final int streamId,
+            final Http2Headers headers,
+            final int padding,
+            final boolean endOfStream) {
+        final Http2Stream stream = connection().stream(streamId);
+        if (stream == null) {
+            return;
+        }
+        final NettyServerStream existing = stream.getProperty(streamKey);
+        if (existing != null) {
+            // Request trailers. gRPC clients do not send them, but they may end the request.
+            if (endOfStream) {
+                existing.onData(input.reset(Unpooled.EMPTY_BUFFER), true);
+            }
+            return;
+        }
+        if (!NettyHeaders.POST.contentEquals(headers.method())) {
+            notFound(streamId);
+            return;
+        }
+        final CharSequence path = headers.path();
+        final GrpcRouter.Route route = path == null ? null : listener.router().lookup(path);
+        if (route == null) {
+            writeHeaders(
+                    streamId,
+                    NettyHeaders.trailers(GrpcStatus.UNIMPLEMENTED, "Method not found: " + path, true, 200),
+                    true);
+            return;
+        }
+        try {
+            final NettyServerStream serverStream = new NettyServerStream(
+                    this, stream, callbackExecutor(route), maxPendingOutboundBytes, writeTimeoutNanos);
+            final CharSequence authority = headers.authority();
+            final GrpcServerCall call = new GrpcServerCall(
+                    route,
+                    new NettyHeaders(headers),
+                    TRANSPORT,
+                    authority == null ? null : authority.toString(),
+                    remoteAddress,
+                    Optional.empty(),
+                    serverStream,
+                    deadlines,
+                    listener.metrics());
+            stream.setProperty(streamKey, serverStream);
+            serverStream.start(call);
+            if (endOfStream) {
+                serverStream.onData(input.reset(Unpooled.EMPTY_BUFFER), true);
+            }
+        } catch (final RuntimeException e) {
+            LOGGER.log(WARNING, "Failed to start gRPC call " + path, e);
+            resetStream(streamId, Http2Error.INTERNAL_ERROR);
+        } finally {
+            input.clear();
+        }
+    }
+
+    @Override
+    public void onHeadersRead(
+            final ChannelHandlerContext context,
+            final int streamId,
+            final Http2Headers headers,
+            final int streamDependency,
+            final short weight,
+            final boolean exclusive,
+            final int padding,
+            final boolean endOfStream) {
+        onHeadersRead(context, streamId, headers, padding, endOfStream);
+    }
+
+    @Override
+    public int onDataRead(
+            final ChannelHandlerContext context,
+            final int streamId,
+            final ByteBuf data,
+            final int padding,
+            final boolean endOfStream) {
+        final Http2Stream stream = connection().stream(streamId);
+        final NettyServerStream serverStream = stream == null ? null : stream.getProperty(streamKey);
+        if (serverStream == null) {
+            return data.readableBytes() + padding;
+        }
+        try {
+            serverStream.onData(input.reset(data), endOfStream);
+        } finally {
+            input.clear();
+        }
+        // Data bytes are returned to the window once the call has consumed them; padding is returned now.
+        return padding;
+    }
+
+    @Override
+    public void onPriorityRead(
+            final ChannelHandlerContext context,
+            final int streamId,
+            final int streamDependency,
+            final short weight,
+            final boolean exclusive) {}
+
+    @Override
+    public void onRstStreamRead(final ChannelHandlerContext context, final int streamId, final long errorCode) {
+        // The stream closes, which cancels its call.
+    }
+
+    @Override
+    public void onSettingsAckRead(final ChannelHandlerContext context) {}
+
+    @Override
+    public void onSettingsRead(final ChannelHandlerContext context, final Http2Settings settings) {}
+
+    @Override
+    public void onPingRead(final ChannelHandlerContext context, final long data) {}
+
+    @Override
+    public void onPingAckRead(final ChannelHandlerContext context, final long data) {}
+
+    @Override
+    public void onPushPromiseRead(
+            final ChannelHandlerContext context,
+            final int streamId,
+            final int promisedStreamId,
+            final Http2Headers headers,
+            final int padding) {}
+
+    @Override
+    public void onGoAwayRead(
+            final ChannelHandlerContext context,
+            final int lastStreamId,
+            final long errorCode,
+            final ByteBuf debugData) {
+        // Streams the GOAWAY covers are closed by the connection, which cancels their calls.
+    }
+
+    @Override
+    public void onWindowUpdateRead(final ChannelHandlerContext context, final int streamId, final int windowSize) {}
+
+    @Override
+    public void onUnknownFrame(
+            final ChannelHandlerContext context,
+            final byte frameType,
+            final int streamId,
+            final Http2Flags flags,
+            final ByteBuf payload) {}
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Used by streams
+
+    /** The connection's event loop. */
+    @NonNull
+    EventExecutor eventLoop() {
+        return eventLoop;
+    }
+
+    /** The connection's buffer allocator. */
+    @NonNull
+    ByteBufAllocator alloc() {
+        return ctx.alloc();
+    }
+
+    /** A new promise for a write. Event loop only. */
+    @NonNull
+    ChannelPromise newPromise() {
+        return ctx.newPromise();
+    }
+
+    /**
+     * Run a write on the event loop, after any writes already queued. Runs it at once when called on the event loop
+     * with nothing queued. May be called from any thread.
+     *
+     * @param write the write
+     */
+    void write(@NonNull final Runnable write) {
+        if (eventLoop.inEventLoop()) {
+            if (!writes.isEmpty()) {
+                // Keep order with writes queued from other threads.
+                writes.add(write);
+                drainWrites();
+            } else {
+                write.run();
+            }
+            requestFlush();
+        } else {
+            writes.add(write);
+            if (drainScheduled.compareAndSet(false, true)) {
+                eventLoop.execute(drainTask);
+            }
+        }
+    }
+
+    private void drainScheduledWrites() {
+        drainScheduled.set(false);
+        drainWrites();
+        flushNow();
+    }
+
+    private void drainWrites() {
+        Runnable write;
+        while ((write = writes.poll()) != null) {
+            try {
+                write.run();
+            } catch (final RuntimeException e) {
+                LOGGER.log(WARNING, "gRPC write failed", e);
+            }
+        }
+    }
+
+    /** Make sure writes made outside a read batch are flushed, once per event loop task batch. */
+    private void requestFlush() {
+        if (!inRead && !flushScheduled) {
+            flushScheduled = true;
+            eventLoop.execute(flushTask);
+        }
+    }
+
+    private void flushScheduled() {
+        flushScheduled = false;
+        flushNow();
+    }
+
+    /** Flush through this handler, so the flow controller writes what it holds, then the channel. */
+    private void flushNow() {
+        flush(ctx);
+    }
+
+    /** Write headers or trailers. Event loop only. */
+    void writeHeaders(final int streamId, @NonNull final Http2Headers headers, final boolean endOfStream) {
+        encoder().writeHeaders(ctx, streamId, headers, 0, endOfStream, ctx.newPromise());
+    }
+
+    /** Write a DATA frame, which takes ownership of the buffer. Event loop only. */
+    void writeData(final int streamId, @NonNull final ByteBuf data, @NonNull final ChannelPromise promise) {
+        encoder().writeData(ctx, streamId, data, 0, false, promise);
+    }
+
+    /** Reset a stream with CANCEL. Event loop only. */
+    void resetStream(final int streamId) {
+        resetStream(streamId, Http2Error.CANCEL);
+    }
+
+    private void resetStream(final int streamId, @NonNull final Http2Error error) {
+        resetStream(ctx, streamId, error.code(), ctx.newPromise());
+        requestFlush();
+    }
+
+    /**
+     * Return inbound flow-control credit for a stream, and flush any WINDOW_UPDATE. Event loop only. Credit for a
+     * closed stream is ignored: closing returned it.
+     */
+    void consumeBytes(@NonNull final Http2Stream stream, final int bytes) {
+        try {
+            connection().local().flowController().consumeBytes(stream, bytes);
+        } catch (final Http2Exception e) {
+            onError(ctx, false, e);
+        }
+        requestFlush();
+    }
+
+    /** Close the connection gracefully with GOAWAY. May be called from any thread. */
+    void closeConnection() {
+        // Through the pipeline, so this handler's close sends GOAWAY and lets open streams finish.
+        ctx.channel().close();
+    }
+
+    /**
+     * Close the connection gracefully: send GOAWAY, let open streams finish, then close, forcing it after
+     * {@code graceMillis}. May be called from any thread.
+     *
+     * @param graceMillis how long open streams may continue
+     */
+    void shutdownGracefully(final long graceMillis) {
+        eventLoop.execute(() -> {
+            gracefulShutdownTimeoutMillis(graceMillis);
+            ctx.channel().close();
+        });
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+
+    /** The executor for a call's application callbacks: direct, or serialized per stream onto the route's executor. */
+    @NonNull
+    private Executor callbackExecutor(@NonNull final GrpcRouter.Route route) {
+        final Executor executor = listener.executorFor(route);
+        return executor == GrpcServiceOptions.DIRECT_EXECUTOR
+                ? executor
+                : new SerialExecutor(executor, eventLoop, onSaturated);
+    }
+
+    /** Answer a non-POST request with 404 {@code text/plain}. */
+    private void notFound(final int streamId) {
+        final Http2Headers headers = new DefaultHttp2Headers(false, 2)
+                .status(NettyHeaders.STATUS_NOT_FOUND)
+                .add(NettyHeaders.CONTENT_TYPE, NettyHeaders.TEXT_PLAIN);
+        writeHeaders(streamId, headers, false);
+        encoder().writeData(ctx, streamId, Unpooled.wrappedBuffer(NOT_FOUND_BODY), 0, true, ctx.newPromise());
+        LOGGER.log(DEBUG, "Not found: non-POST request on stream {0}", streamId);
+    }
+
+    /** Builds a {@link GrpcHttp2Handler} with a listener's HTTP/2 settings. */
+    private static final class Builder extends AbstractHttp2ConnectionHandlerBuilder<GrpcHttp2Handler, Builder> {
+        private final ListenerContext listener;
+
+        Builder(@NonNull final ListenerContext context) {
+            this.listener = context;
+            final com.hedera.pbj.grpc.netty.Http2Settings settings =
+                    context.listener().http2();
+            final Http2Settings initial = new Http2Settings()
+                    .initialWindowSize(settings.initialWindowSize())
+                    .maxFrameSize(settings.maxFrameSize())
+                    .maxHeaderListSize(settings.maxHeaderListSize());
+            if (settings.maxConcurrentStreams() != Integer.MAX_VALUE) {
+                initial.maxConcurrentStreams(settings.maxConcurrentStreams());
+            }
+            initialSettings(initial);
+            server(true);
+            decoderEnforceMaxRstFramesPerWindow(
+                    settings.maxRstFramesPerWindow(), (int) settings.rstWindow().toSeconds());
+            decoderEnforceMaxConsecutiveEmptyDataFrames(settings.maxConsecutiveEmptyDataFrames());
+        }
+
+        @Override
+        public GrpcHttp2Handler build() {
+            return super.build();
+        }
+
+        @Override
+        protected GrpcHttp2Handler build(
+                final Http2ConnectionDecoder decoder,
+                final Http2ConnectionEncoder encoder,
+                final Http2Settings initialSettings) {
+            final GrpcHttp2Handler handler = new GrpcHttp2Handler(decoder, encoder, initialSettings, listener);
+            frameListener(handler);
+            return handler;
+        }
+    }
+}
