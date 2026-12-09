@@ -195,7 +195,8 @@ class NettyTlsTest {
                         })
                         .close())
                 .isInstanceOf(SSLException.class);
-        // A protocol the server does not allow.
+        // A protocol the server does not allow. The JDK disables TLSv1.1, so this client fails on its own side;
+        // the enabled-protocols assertion above and serverOnlyAllowingTls13RejectsTls12Client cover the server.
         assertThatThrownBy(() -> handshake(port, s -> s.setEnabledProtocols(new String[] {"TLSv1.1"}))
                         .close())
                 .isInstanceOf(SSLException.class);
@@ -329,10 +330,73 @@ class NettyTlsTest {
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(missing.toString());
         assertThatThrownBy(() -> PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                        .clientAuth(PbjTlsConfig.ClientAuth.REQUIRE)
                         .trustPem(missing)
                         .build())
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining(missing.toString());
+    }
+
+    @Test
+    void clientAuthWithoutTrustThrowsAtBuild() {
+        for (final PbjTlsConfig.ClientAuth auth :
+                List.of(PbjTlsConfig.ClientAuth.OPTIONAL, PbjTlsConfig.ClientAuth.REQUIRE)) {
+            assertThatThrownBy(() -> PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                            .clientAuth(auth)
+                            .build())
+                    .isInstanceOf(IllegalArgumentException.class)
+                    .hasMessageContaining("trust");
+        }
+    }
+
+    @Test
+    void trustWithoutClientAuthThrowsAtBuild() throws Exception {
+        assertThatThrownBy(() -> PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                        .trustPem(CA)
+                        .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("clientAuth");
+        final TrustManagerFactory trust = trustManagerFactory();
+        assertThatThrownBy(() -> PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                        .clientAuth(PbjTlsConfig.ClientAuth.NONE)
+                        .trustManager(trust)
+                        .build())
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("clientAuth");
+    }
+
+    @Test
+    void handshakeTimeoutClosesSilentClient() throws Exception {
+        final PbjNettyServer server = startTls(PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                .handshakeTimeout(Duration.ofMillis(200))
+                .build());
+        try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), server.port(TestServers.LISTENER))) {
+            socket.setSoTimeout(5000);
+            final long start = System.nanoTime();
+            // The client sends nothing; the server closes once the handshake times out.
+            assertThat(socket.getInputStream().read()).isEqualTo(-1);
+            assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(4));
+        }
+    }
+
+    @Test
+    void peerCertificateChainIsCopiedPerCall() throws Exception {
+        final PbjNettyServer server = startTls(PbjTlsConfig.fromPem(SERVER_CRT, SERVER_KEY)
+                .clientAuth(PbjTlsConfig.ClientAuth.REQUIRE)
+                .trustPem(CA)
+                .build());
+        final GreeterGrpc.GreeterBlockingStub stub = tlsStub(server, true);
+        stub.sayHello(PBJ);
+        final Certificate[] first =
+                greeter.lastOptions.get().remoteCertificateChain().orElseThrow();
+        Arrays.fill(first, null);
+        // A second call on the same connection sees the chain unchanged.
+        stub.sayHello(PBJ);
+        final Certificate[] second =
+                greeter.lastOptions.get().remoteCertificateChain().orElseThrow();
+        assertThat(second).isNotSameAs(first).doesNotContainNull();
+        assertThat(((X509Certificate) second[0]).getSubjectX500Principal().getName())
+                .isEqualTo("CN=pbj-test-client");
     }
 
     @Test

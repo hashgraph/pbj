@@ -11,6 +11,7 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import io.netty.buffer.ByteBufAllocator;
 import io.netty.handler.ssl.SslContext;
+import java.time.Duration;
 import java.util.concurrent.Executor;
 
 /**
@@ -24,7 +25,7 @@ import java.util.concurrent.Executor;
  *     callbacks onto
  * @param metrics the server's metrics listener
  * @param allocator the server's buffer allocator
- * @param sslContext the TLS context of a TLS listener, or null for plaintext
+ * @param tls the TLS setup of a TLS listener, or null for plaintext
  */
 public record ListenerContext(
         @NonNull PbjListener listener,
@@ -32,7 +33,22 @@ public record ListenerContext(
         @NonNull Executor callbackExecutor,
         @NonNull GrpcMetrics metrics,
         @NonNull ByteBufAllocator allocator,
-        @Nullable SslContext sslContext) {
+        @Nullable Tls tls) {
+    /**
+     * The TLS setup of a listener.
+     *
+     * @param sslContext creates each connection's TLS engine
+     * @param handshakeTimeout how long a handshake may take before the connection is closed
+     */
+    public record Tls(
+            @NonNull SslContext sslContext, @NonNull Duration handshakeTimeout) {
+        /** Validates the arguments. */
+        public Tls {
+            requireNonNull(sslContext, "sslContext");
+            requireNonNull(handshakeTimeout, "handshakeTimeout");
+        }
+    }
+
     /** Validates the arguments. */
     public ListenerContext {
         requireNonNull(listener, "listener");

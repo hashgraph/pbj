@@ -370,7 +370,8 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                     TRANSPORT,
                     authority == null ? null : authority.toString(),
                     remoteAddress,
-                    peerCertificates,
+                    // A copy per call, so no service can change the chain later calls see.
+                    peerCertificates.map(Certificate[]::clone),
                     serverStream,
                     deadlines,
                     listener.metrics());

@@ -213,7 +213,7 @@ public final class PbjNettyServer {
                 callbackExecutor(listener),
                 metrics,
                 allocator,
-                tls == null ? null : tls.sslContext());
+                tls == null ? null : new ListenerContext.Tls(tls.sslContext(), tls.handshakeTimeout()));
         final ConnectionLimiter limiter = new ConnectionLimiter(socket.maxConnections());
         final ServerBootstrap bootstrap = new ServerBootstrap()
                 .group(eventLoops.acceptorGroup(), eventLoops.workerGroup())

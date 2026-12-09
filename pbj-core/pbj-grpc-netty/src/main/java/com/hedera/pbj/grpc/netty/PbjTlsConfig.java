@@ -181,9 +181,9 @@ public final class PbjTlsConfig {
         }
 
         /**
-         * Set whether clients are asked for a certificate. Default {@link ClientAuth#NONE}. Client certificates are
-         * checked against {@link #trustPem(Path)} or {@link #trustManager(TrustManagerFactory)}, or the JDK's default
-         * trust store if neither is set.
+         * Set whether clients are asked for a certificate. Default {@link ClientAuth#NONE}. With
+         * {@link ClientAuth#OPTIONAL} or {@link ClientAuth#REQUIRE}, client certificates are checked against
+         * {@link #trustPem(Path)} or {@link #trustManager(TrustManagerFactory)}, one of which must be set.
          *
          * @param clientAuth the client authentication mode
          * @return this builder
@@ -241,14 +241,24 @@ public final class PbjTlsConfig {
          * Build the configuration, reading any PEM files.
          *
          * @return the configuration
-         * @throws IllegalArgumentException if a file cannot be read, does not hold valid certificates or a key, or a
-         *     protocol or cipher suite is not supported
+         * @throws IllegalArgumentException if a file cannot be read, does not hold valid certificates or a key, a
+         *     protocol or cipher suite is not supported, client authentication is on without trust, or trust is set
+         *     with client authentication off
          */
         @NonNull
         public PbjTlsConfig build() {
             if (keyManager == null) {
                 readable(requireNonNull(certChain), "certificate chain");
                 readable(requireNonNull(key), "private key");
+            }
+            final boolean trustSet = trustPem != null || trustManager != null;
+            if (clientAuth != ClientAuth.NONE && !trustSet) {
+                // Otherwise the JDK's default trust store would accept any publicly issued client certificate.
+                throw new IllegalArgumentException("clientAuth " + clientAuth + " needs trustPem or trustManager");
+            }
+            if (clientAuth == ClientAuth.NONE && trustSet) {
+                throw new IllegalArgumentException(
+                        "trustPem or trustManager is only used with clientAuth OPTIONAL" + " or REQUIRE");
             }
             if (trustPem != null) {
                 readable(trustPem, "trusted certificates");

@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.grpc.netty.internal;
 
-import com.hedera.pbj.grpc.netty.PbjTlsConfig;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import io.netty.channel.Channel;
-import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslHandler;
 
 /** Sets up and closes accepted server connections, keeping the Netty protocol handlers internal. */
@@ -19,16 +17,13 @@ public final class ServerConnections {
      * @param listener the listener it was accepted on
      */
     public static void init(@NonNull final Channel channel, @NonNull final ListenerContext listener) {
-        final SslContext sslContext = listener.sslContext();
-        if (sslContext == null) {
+        final ListenerContext.Tls tls = listener.tls();
+        if (tls == null) {
             channel.pipeline().addLast(new ProtocolDetector(listener, true));
             return;
         }
-        final SslHandler ssl = sslContext.newHandler(channel.alloc());
-        final PbjTlsConfig tls = listener.listener().tls();
-        if (tls != null) {
-            ssl.setHandshakeTimeoutMillis(tls.handshakeTimeout().toMillis());
-        }
+        final SslHandler ssl = tls.sslContext().newHandler(channel.alloc());
+        ssl.setHandshakeTimeoutMillis(tls.handshakeTimeout().toMillis());
         channel.pipeline().addLast(ssl, new TlsProtocolNegotiator(listener));
     }
 
