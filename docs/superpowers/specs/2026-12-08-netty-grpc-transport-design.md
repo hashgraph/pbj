@@ -215,6 +215,8 @@ behaviour (decision: best result, one behaviour everywhere):
   dropped with no per-call signal).
 - **Deadline after the client half-closed:** only the app's response subscription is cancelled; the request pipeline
   (already completed) is not sent `onError` (was: always `onError(DEADLINE_EXCEEDED)`).
+- **`open()` throwing a non-gRPC exception:** clients now see `UNKNOWN` in well-formed trailers (was a malformed
+  second HEADERS frame that grpc-java reported as `INTERNAL`).
 - **Request message over the size limit:** `RESOURCE_EXHAUSTED` (gRPC convention; was `INVALID_ARGUMENT`).
 Helidon tests that assert the old behaviour are updated. Release notes call out the change for apps that relied on
 `onComplete()` after a reset. Helidon's client still connects once and does not reconnect (transport-specific, §8).
