@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
@@ -116,15 +117,18 @@ public class PbjGrpcCallTest {
     private Headers headers;
 
     private PbjGrpcCall createCall(final ServiceInterface.RequestOptions options) {
+        return createCall(
+                options, new PbjGrpcClientConfig(READ_TIMEOUT, tls, OPTIONS.authority(), OPTIONS.contentType()));
+    }
+
+    private PbjGrpcCall createCall(final ServiceInterface.RequestOptions options, final PbjGrpcClientConfig config) {
         doReturn(webClient).when(grpcClient).getWebClient();
         doReturn(executor).when(webClient).executor();
         // Only used in tests that verify timeout pings:
         lenient().doReturn(clientConnection).when(grpcClient).getClientConnection();
         lenient().doReturn(dataWriter).when(clientConnection).writer();
 
-        final PbjGrpcClientConfig config =
-                new PbjGrpcClientConfig(READ_TIMEOUT, tls, OPTIONS.authority(), OPTIONS.contentType());
-        // The config is only read in the receiving loop:
+        // The call reads the config when it is created and in the receiving loop:
         lenient().doReturn(config).when(grpcClient).getConfig();
 
         return new PbjGrpcCall(grpcClient, grpcClientStream, options, METHOD_NAME, requestCodec, replyCodec, pipeline);
@@ -211,7 +215,12 @@ public class PbjGrpcCallTest {
     }
 
     private Runnable fetchReceiveRepliesLoop() {
-        final PbjGrpcCall call = createCall(OPTIONS);
+        return fetchReceiveRepliesLoop(
+                new PbjGrpcClientConfig(READ_TIMEOUT, tls, OPTIONS.authority(), OPTIONS.contentType()));
+    }
+
+    private Runnable fetchReceiveRepliesLoop(final PbjGrpcClientConfig config) {
+        final PbjGrpcCall call = createCall(OPTIONS, config);
 
         lenient().doReturn(http2Headers).when(grpcClientStream).readHeaders();
         lenient().doReturn(headers).when(http2Headers).httpHeaders();
@@ -237,6 +246,7 @@ public class PbjGrpcCallTest {
 
         runnable.run();
 
+        verify(pipeline, times(1)).clientEndStreamReceived();
         verify(pipeline, times(1)).onComplete();
         verifyNoMoreInteractions(pipeline);
     }
@@ -263,6 +273,7 @@ public class PbjGrpcCallTest {
         runnable.run();
 
         verify(grpcClientStream, times(1)).sendPing();
+        verify(pipeline, times(1)).clientEndStreamReceived();
         verify(pipeline, times(1)).onComplete();
         verifyNoMoreInteractions(pipeline);
     }
@@ -316,6 +327,7 @@ public class PbjGrpcCallTest {
         verify(pipeline, times(1)).onNext(reply);
         verify(pipeline, times(1)).onComplete();
         // A ping:
+        verify(pipeline, times(1)).clientEndStreamReceived();
         if (isTimeout) verify(grpcClientStream, times(1)).sendPing();
         verifyNoMoreInteractions(pipeline);
     }
@@ -339,9 +351,9 @@ public class PbjGrpcCallTest {
 
         final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
         verify(pipeline, times(1)).onError(captor.capture());
-        final Throwable throwable = captor.getValue();
-        assertInstanceOf(RuntimeException.class, throwable);
-        assertEquals("test socket exception", throwable.getMessage());
+        final GrpcException grpcException = assertInstanceOf(GrpcException.class, captor.getValue());
+        assertEquals(GrpcStatus.UNAVAILABLE, grpcException.status());
+        assertEquals("test socket exception", grpcException.getCause().getMessage());
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -376,7 +388,12 @@ public class PbjGrpcCallTest {
 
         runnable.run();
 
-        verify(pipeline, times(1)).onError(exception);
+        final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
+        verify(pipeline, times(1)).onError(captor.capture());
+        final GrpcException grpcException = assertInstanceOf(GrpcException.class, captor.getValue());
+        assertEquals(GrpcStatus.INTERNAL, grpcException.status());
+        assertSame(exception, grpcException.getCause());
+        verify(grpcClientStream).cancel();
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -384,10 +401,12 @@ public class PbjGrpcCallTest {
     public void testReceiveRepliesLoopProcessHeadersStatusZero() {
         final Runnable runnable = fetchReceiveRepliesLoop();
 
-        doReturn(CompletableFuture.completedFuture(headers))
+        lenient()
+                .doReturn(CompletableFuture.completedFuture(headers))
                 .when(grpcClientStream)
                 .trailers();
-        doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
+        // A status in the response headers ends the call before the stream state or trailers are read.
+        lenient().doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
 
         doReturn(false).when(headers).contains(any(HeaderName.class));
         doReturn(true).when(headers).contains(eq(GRPC_STATUS));
@@ -397,6 +416,7 @@ public class PbjGrpcCallTest {
 
         runnable.run();
 
+        verify(pipeline, times(1)).clientEndStreamReceived();
         verify(pipeline, times(1)).onComplete();
         verifyNoMoreInteractions(pipeline);
     }
@@ -405,7 +425,8 @@ public class PbjGrpcCallTest {
     public void testReceiveRepliesLoopProcessHeadersStatusOne() {
         final Runnable runnable = fetchReceiveRepliesLoop();
 
-        doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
+        // A status in the response headers ends the call before the stream state or trailers are read.
+        lenient().doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
 
         doReturn(false).when(headers).contains(any(HeaderName.class));
         doReturn(true).when(headers).contains(eq(GRPC_STATUS));
@@ -421,8 +442,9 @@ public class PbjGrpcCallTest {
         assertInstanceOf(GrpcException.class, throwable);
         final GrpcException grpcException = (GrpcException) throwable;
         assertEquals(GrpcStatus.CANCELLED, grpcException.status());
-        assertEquals("", grpcException.getMessage());
+        assertNull(grpcException.getMessage());
 
+        verify(pipeline).clientEndStreamReceived();
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -430,7 +452,8 @@ public class PbjGrpcCallTest {
     public void testReceiveRepliesLoopProcessHeadersStatusUnknown() {
         final Runnable runnable = fetchReceiveRepliesLoop();
 
-        doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
+        // A status in the response headers ends the call before the stream state or trailers are read.
+        lenient().doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
 
         doReturn(false).when(headers).contains(any(HeaderName.class));
         doReturn(true).when(headers).contains(eq(GRPC_STATUS));
@@ -446,8 +469,9 @@ public class PbjGrpcCallTest {
         assertInstanceOf(GrpcException.class, throwable);
         final GrpcException grpcException = (GrpcException) throwable;
         assertEquals(GrpcStatus.UNKNOWN, grpcException.status());
-        assertEquals("", grpcException.getMessage());
+        assertNull(grpcException.getMessage());
 
+        verify(pipeline).clientEndStreamReceived();
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -455,7 +479,8 @@ public class PbjGrpcCallTest {
     public void testReceiveRepliesLoopProcessHeadersStatusMalformed() {
         final Runnable runnable = fetchReceiveRepliesLoop();
 
-        doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
+        // A status in the response headers ends the call before the stream state or trailers are read.
+        lenient().doReturn(Http2StreamState.CLOSED).when(grpcClientStream).streamState();
 
         doReturn(false).when(headers).contains(any(HeaderName.class));
         doReturn(true).when(headers).contains(eq(GRPC_STATUS));
@@ -467,10 +492,11 @@ public class PbjGrpcCallTest {
 
         final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
         verify(pipeline, times(1)).onError(captor.capture());
-        final Throwable throwable = captor.getValue();
-        assertInstanceOf(RuntimeException.class, throwable);
-        assertEquals("Invalid GRPC_STATUS: NotANumber with message ", throwable.getMessage());
+        final GrpcException grpcException = assertInstanceOf(GrpcException.class, captor.getValue());
+        assertEquals(GrpcStatus.UNKNOWN, grpcException.status());
+        assertEquals("Invalid grpc-status: NotANumber", grpcException.getMessage());
 
+        verify(pipeline).clientEndStreamReceived();
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -500,8 +526,9 @@ public class PbjGrpcCallTest {
         assertInstanceOf(GrpcException.class, throwable);
         final GrpcException grpcException = (GrpcException) throwable;
         assertEquals(GrpcStatus.CANCELLED, grpcException.status());
-        assertEquals("", grpcException.getMessage());
+        assertNull(grpcException.getMessage());
 
+        verify(pipeline).clientEndStreamReceived();
         verifyNoMoreInteractions(pipeline);
     }
 
@@ -521,6 +548,7 @@ public class PbjGrpcCallTest {
 
         runnable.run();
 
+        verify(pipeline, times(1)).clientEndStreamReceived();
         verify(pipeline, times(1)).onComplete();
         verifyNoMoreInteractions(pipeline);
     }
@@ -543,8 +571,9 @@ public class PbjGrpcCallTest {
 
         final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
         verify(pipeline, times(1)).onError(captor.capture());
-        final Throwable throwable = captor.getValue();
-        assertInstanceOf(ExecutionException.class, throwable);
+        final GrpcException grpcException = assertInstanceOf(GrpcException.class, captor.getValue());
+        assertEquals(GrpcStatus.UNAVAILABLE, grpcException.status());
+        final Throwable throwable = assertInstanceOf(ExecutionException.class, grpcException.getCause());
         assertEquals("test execution exception", throwable.getMessage());
         assertEquals("inner", throwable.getCause().getMessage());
 
@@ -554,7 +583,6 @@ public class PbjGrpcCallTest {
     @ParameterizedTest
     @ValueSource(strings = {"gzip", "identity"})
     void rejectsOversizedDecodedRepliesAndCompressedIdentityReplies(final String encoding) throws Exception {
-        final Runnable runnable = fetchReceiveRepliesLoop();
         final PbjGrpcClientConfig config = new PbjGrpcClientConfig(
                 READ_TIMEOUT,
                 tls,
@@ -564,7 +592,7 @@ public class PbjGrpcCallTest {
                 java.util.Set.of(encoding),
                 1024,
                 4096);
-        doReturn(config).when(grpcClient).getConfig();
+        final Runnable runnable = fetchReceiveRepliesLoop(config);
         doReturn(WritableHeaders.create().add(HeaderNames.create("grpc-encoding"), encoding))
                 .when(http2Headers)
                 .httpHeaders();
@@ -595,7 +623,6 @@ public class PbjGrpcCallTest {
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void acceptsReplyFieldAtCodecLimitWithProtobufOverhead(final boolean compressed) throws Exception {
-        final Runnable runnable = fetchReceiveRepliesLoop();
         final PbjGrpcClientConfig config = new PbjGrpcClientConfig(
                 READ_TIMEOUT,
                 tls,
@@ -605,7 +632,7 @@ public class PbjGrpcCallTest {
                 java.util.Set.of("gzip"),
                 1024,
                 4096);
-        doReturn(config).when(grpcClient).getConfig();
+        final Runnable runnable = fetchReceiveRepliesLoop(config);
         final Headers responseHeaders = WritableHeaders.create().add(HeaderNames.create("grpc-encoding"), "gzip");
         doReturn(responseHeaders).when(http2Headers).httpHeaders();
         final CompletableFuture<Headers> trailers = new CompletableFuture<>();
@@ -644,7 +671,117 @@ public class PbjGrpcCallTest {
         assertEquals(decoded.length, decodedData.getValue().readBytes(received));
         assertArrayEquals(decoded, received);
         verify(pipeline).onNext(reply);
+        verify(pipeline).clientEndStreamReceived();
         verify(pipeline).onComplete();
+        verifyNoMoreInteractions(pipeline);
+    }
+
+    @Test
+    public void testCancelResetsStreamAndReportsCancelled() {
+        final PbjGrpcCall call = createCall(OPTIONS);
+
+        call.cancel();
+        call.cancel();
+
+        verify(grpcClientStream, times(1)).cancel();
+        final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
+        verify(pipeline, times(1)).onError(captor.capture());
+        assertEquals(
+                GrpcStatus.CANCELLED,
+                assertInstanceOf(GrpcException.class, captor.getValue()).status());
+        verifyNoMoreInteractions(pipeline);
+
+        // Requests after cancel are not written to the reset stream.
+        call.sendRequest(new Object(), false);
+        verify(grpcClientStream, times(0)).writeData(any(BufferData.class), any(Boolean.class));
+    }
+
+    @Test
+    public void testDeadlineIsSentAsGrpcTimeout() {
+        doReturn(webClient).when(grpcClient).getWebClient();
+        doReturn(executor).when(webClient).executor();
+        doReturn(new PbjGrpcClientConfig(READ_TIMEOUT, tls, OPTIONS.authority(), OPTIONS.contentType()))
+                .when(grpcClient)
+                .getConfig();
+
+        final PbjGrpcCall call = new PbjGrpcCall(
+                grpcClient,
+                grpcClientStream,
+                OPTIONS,
+                METHOD_NAME,
+                requestCodec,
+                replyCodec,
+                pipeline,
+                Duration.ofSeconds(30));
+
+        final ArgumentCaptor<Http2Headers> http2HeadersCaptor = ArgumentCaptor.forClass(Http2Headers.class);
+        verify(grpcClientStream, times(1)).writeHeaders(http2HeadersCaptor.capture(), eq(false));
+        assertEquals(
+                "30S",
+                http2HeadersCaptor
+                        .getValue()
+                        .httpHeaders()
+                        .get(HeaderNames.createFromLowercase("grpc-timeout"))
+                        .get());
+        call.cancel();
+    }
+
+    @Test
+    public void testDeadlineExpiryCancelsTheCall() throws Exception {
+        doReturn(webClient).when(grpcClient).getWebClient();
+        doReturn(executor).when(webClient).executor();
+        doReturn(new PbjGrpcClientConfig(READ_TIMEOUT, tls, OPTIONS.authority(), OPTIONS.contentType()))
+                .when(grpcClient)
+                .getConfig();
+        final CompletableFuture<Throwable> error = new CompletableFuture<>();
+        doAnswer(invocation -> error.complete(invocation.getArgument(0)))
+                .when(pipeline)
+                .onError(any());
+
+        new PbjGrpcCall(
+                grpcClient,
+                grpcClientStream,
+                OPTIONS,
+                METHOD_NAME,
+                requestCodec,
+                replyCodec,
+                pipeline,
+                Duration.ofMillis(10));
+
+        final GrpcException grpcException = assertInstanceOf(GrpcException.class, error.get(10, TimeUnit.SECONDS));
+        assertEquals(GrpcStatus.DEADLINE_EXCEEDED, grpcException.status());
+        verify(grpcClientStream).cancel();
+    }
+
+    @Test
+    public void testReceiveRepliesLoopReadsTrailersOnlyStatusAfterHeaderTimeout() {
+        final Runnable runnable = fetchReceiveRepliesLoop();
+
+        final AtomicBoolean readHeadersCalled = new AtomicBoolean(false);
+        doAnswer(invocation -> {
+                    if (readHeadersCalled.compareAndSet(false, true)) {
+                        throw mock(StreamTimeoutException.class);
+                    }
+                    return http2Headers;
+                })
+                .when(grpcClientStream)
+                .readHeaders();
+        // The stream ended while the loop waited for the headers.
+        doReturn(Http2StreamState.HALF_CLOSED_REMOTE).when(grpcClientStream).streamState();
+        doReturn(false).when(headers).contains(any(HeaderName.class));
+        doReturn(true).when(headers).contains(eq(GRPC_STATUS));
+        final Header statusHeader = mock(Header.class);
+        doReturn(List.of("5")).when(statusHeader).allValues();
+        doReturn(statusHeader).when(headers).get(eq(GRPC_STATUS));
+
+        runnable.run();
+
+        final ArgumentCaptor<Throwable> captor = ArgumentCaptor.forClass(Throwable.class);
+        verify(pipeline, times(1)).onError(captor.capture());
+        assertEquals(
+                GrpcStatus.NOT_FOUND,
+                assertInstanceOf(GrpcException.class, captor.getValue()).status());
+        verify(pipeline).clientEndStreamReceived();
         verifyNoMoreInteractions(pipeline);
     }
 }

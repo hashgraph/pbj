@@ -6,5 +6,9 @@ module com.hedera.pbj.grpc.common {
     requires static transitive com.github.spotbugs.annotations;
 
     exports com.hedera.pbj.grpc.common;
+    exports com.hedera.pbj.grpc.common.client;
     exports com.hedera.pbj.grpc.common.compression;
+    exports com.hedera.pbj.grpc.common.metrics;
+    exports com.hedera.pbj.grpc.common.server;
+    exports com.hedera.pbj.grpc.common.web;
 }

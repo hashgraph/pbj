@@ -3,8 +3,6 @@ package com.hedera.pbj.grpc.helidon;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
-import com.hedera.pbj.runtime.grpc.GrpcException;
-import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
@@ -27,7 +25,7 @@ import org.junit.jupiter.api.Timeout;
 class PbjNativeDeadlineIntegrationTest {
     @Test
     @Timeout(10)
-    void serverSchedulerExpiresAnIdleNativeStreamAndNotifiesItsPipelineOnce() throws Exception {
+    void serverSchedulerExpiresAnIdleNativeStreamAndCancelsItsResponseOnce() throws Exception {
         final IdleService service = new IdleService();
         final WebServer server = WebServer.builder()
                 .port(0)
@@ -55,11 +53,11 @@ class PbjNativeDeadlineIntegrationTest {
             }
             assertThat(Duration.ofNanos(System.nanoTime() - started)).isGreaterThanOrEqualTo(Duration.ofMillis(100));
             assertThat(service.requestReceived.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(service.errorReceived.await(2, TimeUnit.SECONDS)).isTrue();
-            assertThat(service.errors).hasValue(1);
-            assertThat(service.failure.get())
-                    .isInstanceOfSatisfying(GrpcException.class, exception -> assertThat(exception.status())
-                            .isEqualTo(GrpcStatus.DEADLINE_EXCEEDED));
+            assertThat(service.responseCancelled.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(service.cancels).hasValue(1);
+            // The client had already finished sending, so the completed request pipeline is not sent an error.
+            assertThat(service.errors).hasValue(0);
+            assertThat(service.failure.get()).isNull();
         } finally {
             server.stop();
         }
@@ -76,7 +74,8 @@ class PbjNativeDeadlineIntegrationTest {
 
     private static final class IdleService implements ServiceInterface {
         private final CountDownLatch requestReceived = new CountDownLatch(1);
-        private final CountDownLatch errorReceived = new CountDownLatch(1);
+        private final CountDownLatch responseCancelled = new CountDownLatch(1);
+        private final AtomicInteger cancels = new AtomicInteger();
         private final AtomicInteger errors = new AtomicInteger();
         private final AtomicReference<Throwable> failure = new AtomicReference<>();
 
@@ -98,6 +97,16 @@ class PbjNativeDeadlineIntegrationTest {
         @Override
         public Pipeline<? super Bytes> open(
                 final Method method, final RequestOptions options, final Pipeline<? super Bytes> replies) {
+            replies.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(final long n) {}
+
+                @Override
+                public void cancel() {
+                    cancels.incrementAndGet();
+                    responseCancelled.countDown();
+                }
+            });
             return new Pipeline<>() {
                 @Override
                 public void onSubscribe(final Flow.Subscription subscription) {
@@ -114,7 +123,6 @@ class PbjNativeDeadlineIntegrationTest {
                 public void onError(final Throwable error) {
                     failure.set(error);
                     errors.incrementAndGet();
-                    errorReceived.countDown();
                 }
 
                 @Override

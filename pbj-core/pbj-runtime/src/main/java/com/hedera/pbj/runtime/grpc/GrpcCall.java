@@ -37,4 +37,16 @@ public interface GrpcCall<RequestT, ReplyT> {
      * Note that sending more requests after calling this method will result in an exception.
      */
     void completeRequests();
+
+    /**
+     * Cancel this call. Implementations send an HTTP/2 {@code RST_STREAM} with the {@code CANCELLED} error code to the
+     * service, and the reply pipeline receives {@code onError(GrpcException(CANCELLED))}.
+     * <p>
+     * The default implementation throws {@link UnsupportedOperationException}.
+     *
+     * @throws UnsupportedOperationException if this call implementation does not support cancellation
+     */
+    default void cancel() {
+        throw new UnsupportedOperationException("cancel() is not supported by this GrpcCall implementation");
+    }
 }

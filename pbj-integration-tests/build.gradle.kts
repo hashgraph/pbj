@@ -25,6 +25,8 @@ jvmDependencyConflicts.consistentResolution {
 javaModuleDependencies {
     moduleNameToGA.put("com.hedera.pbj.integration.tests", "com.hedera.pbj:pbj-integration-tests")
     moduleNameToGA.put("com.hedera.pbj.grpc.common", "com.hedera.pbj:pbj-grpc-common")
+    moduleNameToGA.put("com.hedera.pbj.grpc.netty", "com.hedera.pbj:pbj-grpc-netty")
+    moduleNameToGA.put("com.hedera.pbj.grpc.client.netty", "com.hedera.pbj:pbj-grpc-client-netty")
 }
 
 mainModuleInfo {
@@ -40,6 +42,7 @@ testModuleInfo {
     requires("com.google.protobuf.util")
     requires("com.hedera.pbj.grpc.helidon")
     runtimeOnly("com.hedera.pbj.grpc.client.helidon")
+    requires("com.hedera.pbj.grpc.netty")
     requires("io.helidon.common")
     runtimeOnly("io.helidon.common.tls")
     runtimeOnly("io.helidon.webclient.api")
@@ -53,6 +56,7 @@ testModuleInfo {
 jmhModuleInfo {
     requires("com.hedera.pbj.runtime")
     requires("com.hedera.pbj.grpc.common")
+    requires("com.hedera.pbj.grpc.netty")
     requires("com.google.protobuf.util")
     requires("io.helidon.common")
     requires("io.helidon.webserver")
@@ -88,6 +92,33 @@ jmh {
     // So we disable it when running the `jmh` Gradle target for now.
     // One can still run it locally from an IDE or command-line using the JMH runner.
     excludes = listOf(".*GrpcBench.*")
+}
+
+// Runs the gRPC benchmarks that `jmh` excludes. They run on the jmh classpath rather than from the
+// fat jmh jar, where
+// Helidon's service registry files clash and every Helidon trial fails to connect. JMH arguments go
+// in -PjmhArgs:
+//   ./gradlew jmhGrpc -PjmhArgs="PbjGrpcBench.benchUnary -p weight=LIGHT -wi 1 -i 2 -f 1"
+// With no -PjmhArgs it runs PbjGrpcBench and TestBlockGrpcBench with their annotated settings (a
+// long run).
+tasks.register<JavaExec>("jmhGrpc") {
+    group = "jmh"
+    description = "Runs the PBJ gRPC benchmarks (Helidon and Netty transports) with the JMH runner"
+    val generatedClasses = tasks.named("jmhCompileGeneratedClasses")
+    val generatedResources = tasks.named("jmhRunBytecodeGenerator")
+    classpath(
+        generatedClasses.map { it.outputs.files },
+        generatedResources.map { it.outputs.files },
+        sourceSets["jmh"].runtimeClasspath,
+    )
+    mainClass = "org.openjdk.jmh.Main"
+    args(
+        providers
+            .gradleProperty("jmhArgs")
+            .map { it.trim().split(Regex("\\s+")) }
+            .orElse(listOf("PbjGrpcBench|TestBlockGrpcBench"))
+            .get()
+    )
 }
 
 // `./gradlew build -PpbjPerformance=max` generates the code with every fast code generation option
@@ -208,4 +239,21 @@ tasks.withType<Test>().configureEach {
     // Some also need more memory
     minHeapSize = "512m"
     maxHeapSize = "4096m"
+    // Report every Netty ByteBuf leak, and fail on any, as the pbj-core Netty modules' tests do
+    systemProperties["io.netty.leakDetection.level"] = "PARANOID"
+    // Netty only logs leaks, so fail the task when any test's captured output has a leak report.
+    val testResults = reports.junitXml.outputLocation
+    doLast {
+        val leaky =
+            testResults
+                .get()
+                .asFile
+                .walk()
+                .filter { it.isFile && it.extension == "xml" && it.readText().contains("LEAK:") }
+                .map { it.name }
+                .toList()
+        if (leaky.isNotEmpty()) {
+            throw GradleException("Netty reported ByteBuf leaks (LEAK:) in $leaky")
+        }
+    }
 }

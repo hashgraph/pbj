@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.integration.jmh.grpc;
 
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.helidon.PbjGrpcServiceConfig;
 import com.hedera.pbj.grpc.helidon.PbjRouting;
 import com.hedera.pbj.grpc.helidon.config.PbjConfig;
+import com.hedera.pbj.grpc.netty.PbjListener;
+import com.hedera.pbj.grpc.netty.PbjNettyServer;
 import com.hedera.pbj.integration.grpc.GrpcTestUtils;
 import com.hedera.pbj.integration.grpc.PortsAllocator;
 import com.hedera.pbj.runtime.Codec;
@@ -11,6 +14,10 @@ import com.hedera.pbj.runtime.grpc.GrpcClient;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import io.helidon.webserver.WebServer;
+import java.net.InetSocketAddress;
+import java.time.Duration;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
@@ -47,6 +54,8 @@ import pbj.integration.tests.pbj.integration.tests.HelloRequest;
  *  - PayloadWeight enum
  *  - encodings (e.g. "gzip", or "gzip,identity")
  *  - streamCount in StreamingState below
+ *  - transport: "helidon" runs the Helidon server and client, "netty" the Netty server and client
+ * The system property pbj.bench.networkMbps turns on {@link NetworkLatencySimulator} (Helidon only; off by default).
  */
 @SuppressWarnings("unused")
 @State(Scope.Benchmark)
@@ -59,40 +68,107 @@ public class PbjGrpcBench {
     private static final int INVOCATIONS = 2_000;
 
     static {
-        // 1Gbps network:
-        NetworkLatencySimulator.simulate(1_000, false);
+        // Off unless -Dpbj.bench.networkMbps is set; it can only slow down the Helidon client.
+        NetworkLatencySimulator.simulateIfConfigured(false);
     }
 
-    public record ServerHandle(WebServer server) implements AutoCloseable {
+    /** The transports a benchmark can run on. The server and the client use the same one. */
+    public enum Transport {
+        /** {@code pbj-grpc-helidon} server and {@code pbj-grpc-client-helidon} client. */
+        HELIDON,
+        /** {@code pbj-grpc-netty} server and {@code pbj-grpc-client-netty} client. */
+        NETTY;
+
+        /**
+         * Parse a benchmark parameter value.
+         *
+         * @param name "helidon" or "netty"
+         * @return the transport
+         */
+        public static Transport of(final String name) {
+            final Transport transport = valueOf(name.toUpperCase(Locale.ROOT));
+            if (transport == NETTY && NetworkLatencySimulator.isEnabled()) {
+                throw new IllegalStateException("The network latency simulator only slows down the Helidon client; "
+                        + "unset -D" + NetworkLatencySimulator.SPEED_PROPERTY + " to compare transports");
+            }
+            return transport;
+        }
+
+        /**
+         * Get the client transport of the same name.
+         *
+         * @return the client transport
+         */
+        public GrpcTestUtils.ClientTransport client() {
+            return this == HELIDON ? GrpcTestUtils.ClientTransport.HELIDON : GrpcTestUtils.ClientTransport.NETTY;
+        }
+    }
+
+    /** A running server, stopped by {@link #close()}. */
+    public record ServerHandle(AutoCloseable server) implements AutoCloseable {
+        /** The largest message the benchmark servers accept. */
+        private static final int MAX_PAYLOAD_SIZE = 20 * 1024 * 1024;
+
         @Override
-        public void close() {
-            server.stop();
+        public void close() throws Exception {
+            server.close();
         }
 
+        /**
+         * Start a server for one service.
+         *
+         * @param transport the server transport
+         * @param port the port to bind
+         * @param service the service
+         * @param encodings the reply encoding first, then any other accepted request encodings
+         * @return the running server
+         */
         public static ServerHandle start(
-                final int port, final ServiceInterface service, final PbjGrpcServiceConfig serviceConfig) {
-            final int maxPayloadSize = 20 * 1024 * 1024;
-            final PbjConfig pbjConfig = PbjConfig.builder()
-                    .name("pbj")
-                    .maxMessageSizeBytes(maxPayloadSize)
-                    .build();
-            ;
-            return new ServerHandle(WebServer.builder()
-                    .port(port)
-                    .addProtocol(pbjConfig)
-                    .addRouting(PbjRouting.builder().service(service, serviceConfig))
-                    .maxPayloadSize(maxPayloadSize)
-                    .build()
-                    .start());
+                final Transport transport, final int port, final ServiceInterface service, final String[] encodings) {
+            final String encoding = encodings[0];
+            final Set<String> acceptEncodings = Set.of(encodings);
+            return switch (transport) {
+                case HELIDON -> {
+                    final PbjConfig pbjConfig = PbjConfig.builder()
+                            .name("pbj")
+                            .maxMessageSizeBytes(MAX_PAYLOAD_SIZE)
+                            .build();
+                    final WebServer server = WebServer.builder()
+                            .port(port)
+                            .addProtocol(pbjConfig)
+                            .addRouting(PbjRouting.builder()
+                                    .service(service, new PbjGrpcServiceConfig(encoding, acceptEncodings)))
+                            .maxPayloadSize(MAX_PAYLOAD_SIZE)
+                            .build()
+                            .start();
+                    yield new ServerHandle(server::stop);
+                }
+                case NETTY -> {
+                    final PbjNettyServer server = PbjNettyServer.builder()
+                            .listener(PbjListener.builder("pbj")
+                                    .bind(new InetSocketAddress(port))
+                                    .maxMessageSizeBytes(MAX_PAYLOAD_SIZE)
+                                    .service(
+                                            service,
+                                            new GrpcServiceOptions(
+                                                    encoding, acceptEncodings, MAX_PAYLOAD_SIZE, Map.of(), null))
+                                    .build())
+                            .build();
+                    server.start();
+                    yield new ServerHandle(() -> server.stop(Duration.ofSeconds(1)));
+                }
+            };
         }
     }
 
-    static GreeterInterface.GreeterClient createClient(final int port, final String[] encodings) {
+    static GreeterInterface.GreeterClient createClient(
+            final Transport transport, final int port, final String[] encodings) {
         final GrpcClient grpcClient;
         if (encodings == null || encodings.length == 0) {
-            grpcClient = GrpcTestUtils.createGrpcClient(port, GrpcTestUtils.PROTO_OPTIONS);
+            grpcClient = GrpcTestUtils.createGrpcClient(transport.client(), port, GrpcTestUtils.PROTO_OPTIONS);
         } else {
             grpcClient = GrpcTestUtils.createGrpcClient(
+                    transport.client(),
                     port,
                     GrpcTestUtils.PROTO_OPTIONS,
                     encodings[0],
@@ -112,17 +188,20 @@ public class PbjGrpcBench {
         @Param({"identity", "gzip", "zstd"})
         String encodings;
 
+        @Param({"helidon", "netty"})
+        String transport;
+
         PortsAllocator.Port port;
         ServerHandle server;
         GreeterInterface.GreeterClient client;
 
         void setup(int streamCount) {
             final String[] splitEncodings = encodings.split(",");
-            final PbjGrpcServiceConfig serviceConfig =
-                    new PbjGrpcServiceConfig(splitEncodings[0], Set.of(splitEncodings));
+            final Transport serverTransport = Transport.of(transport);
             port = GrpcTestUtils.PORTS.acquire();
-            server = ServerHandle.start(port.port(), new GreeterService(weight, streamCount), serviceConfig);
-            client = createClient(port.port(), splitEncodings);
+            server = ServerHandle.start(
+                    serverTransport, port.port(), new GreeterService(weight, streamCount), splitEncodings);
+            client = createClient(serverTransport, port.port(), splitEncodings);
         }
 
         @Setup(Level.Trial)
@@ -168,17 +247,20 @@ public class PbjGrpcBench {
         @Param({"1", "10"})
         int streamCount;
 
+        @Param({"helidon", "netty"})
+        String transport;
+
         PortsAllocator.Port port;
         ServerHandle server;
         GreeterInterface.GreeterClient client;
 
         void setup(int streamCount) {
             final String[] splitEncodings = encodings.split(",");
-            final PbjGrpcServiceConfig serviceConfig =
-                    new PbjGrpcServiceConfig(splitEncodings[0], Set.of(splitEncodings));
+            final Transport serverTransport = Transport.of(transport);
             port = GrpcTestUtils.PORTS.acquire();
-            server = ServerHandle.start(port.port(), new GreeterService(weight, streamCount), serviceConfig);
-            client = createClient(port.port(), splitEncodings);
+            server = ServerHandle.start(
+                    serverTransport, port.port(), new GreeterService(weight, streamCount), splitEncodings);
+            client = createClient(serverTransport, port.port(), splitEncodings);
         }
 
         @Setup(Level.Trial)

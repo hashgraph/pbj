@@ -25,11 +25,13 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.FlowControl;
+import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.metrics.api.Metrics;
@@ -55,6 +57,7 @@ import java.util.concurrent.FutureTask;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
@@ -76,6 +79,7 @@ class PbjProtocolHandlerTest {
     private ConnectionContext connectionContext;
 
     private PeerInfo remotePeer;
+    private Runnable onRemotePeer;
 
     @BeforeEach
     void setUp() {
@@ -98,6 +102,7 @@ class PbjProtocolHandlerTest {
                 Optional<Certificate[]> tlsCertificates)
                 implements PeerInfo {}
         remotePeer = new PeerInfoRecord(null, null, 0, Optional.empty(), Optional.empty());
+        onRemotePeer = () -> {};
 
         connectionContext = new ConnectionContext() {
             @Override
@@ -127,6 +132,7 @@ class PbjProtocolHandlerTest {
 
             @Override
             public PeerInfo remotePeer() {
+                onRemotePeer.run();
                 return remotePeer;
             }
 
@@ -723,6 +729,105 @@ class PbjProtocolHandlerTest {
         message.get(2, TimeUnit.SECONDS);
         assertThat(service.error).isInstanceOf(GrpcException.class);
         assertThat(service.errorCount).isEqualTo(1);
+    }
+
+    /**
+     * A client RST_STREAM cancels the call: the application's response subscription is cancelled, its request
+     * pipeline gets {@code onError(GrpcException(CANCELLED))} rather than {@code onComplete()}, and no trailers are
+     * sent on the reset stream.
+     */
+    @Test
+    void rstCancelsAppSubscription() {
+        final AtomicInteger cancels = new AtomicInteger();
+        service.onOpen = () -> service.replies.onSubscribe(new Flow.Subscription() {
+            @Override
+            public void request(final long n) {}
+
+            @Override
+            public void cancel() {
+                cancels.incrementAndGet();
+            }
+        });
+        final PbjProtocolHandler handler = deadlineHandler();
+        handler.init();
+
+        handler.rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+
+        assertThat(cancels).hasValue(1);
+        assertThat(service.completed).isFalse();
+        assertThat(service.error).isInstanceOfSatisfying(GrpcException.class, e -> assertThat(e.status())
+                .isEqualTo(GrpcStatus.CANCELLED));
+        assertThat(service.errorCount).isEqualTo(1);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+        // Only the response headers: nothing more is sent on a reset stream.
+        assertThat(streamWriter.writtenHeaders).hasSize(1);
+
+        // A late response from the application is ignored.
+        service.replies.onNext(Bytes.EMPTY);
+        service.replies.onComplete();
+        assertThat(streamWriter.writtenDataFrames).isEmpty();
+        assertThat(streamWriter.writtenHeaders).hasSize(1);
+    }
+
+    /**
+     * Helidon reports RST_STREAM on the connection's reader thread, so it can arrive while {@code init()} is still
+     * creating or starting the call. The reset must still cancel the call once it has started.
+     */
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rstDuringInitCancelsTheCall(final boolean duringOpen) {
+        final AtomicReference<PbjProtocolHandler> handlerRef = new AtomicReference<>();
+        final AtomicInteger cancels = new AtomicInteger();
+        final Runnable rst = () -> handlerRef.get().rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+        service.onOpen = () -> {
+            service.replies.onSubscribe(new Flow.Subscription() {
+                @Override
+                public void request(final long n) {}
+
+                @Override
+                public void cancel() {
+                    cancels.incrementAndGet();
+                }
+            });
+            if (duringOpen) {
+                rst.run();
+            }
+        };
+        if (!duringOpen) {
+            // Before the call is created.
+            onRemotePeer = rst;
+        }
+        final PbjProtocolHandler handler = deadlineHandler();
+        handlerRef.set(handler);
+
+        handler.init();
+
+        assertThat(cancels).hasValue(1);
+        assertThat(service.error).isInstanceOfSatisfying(GrpcException.class, e -> assertThat(e.status())
+                .isEqualTo(GrpcStatus.CANCELLED));
+        assertThat(service.errorCount).isEqualTo(1);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+        // No trailers on the reset stream.
+        assertThat(streamWriter.writtenHeaders).hasSize(1);
+
+        // Data that Helidon still delivers is ignored.
+        sendAllData(handler, createRequestData("late"));
+        assertThat(service.receivedBytes).isEmpty();
+    }
+
+    /** A request message larger than the configured maximum fails the call with RESOURCE_EXHAUSTED. */
+    @Test
+    void oversizeRequestIsResourceExhausted() {
+        final PbjProtocolHandler handler = deadlineHandler();
+        handler.init();
+
+        final Bytes oversize = Bytes.wrap(new byte[config.maxMessageSizeBytes() + 1]);
+        handler.data(createDataFrameHeader((int) oversize.length()), createDataFrameBytes(0, oversize));
+
+        assertThat(service.receivedBytes).isEmpty();
+        assertSingleTerminalStatus(GrpcStatus.RESOURCE_EXHAUSTED);
+        assertThat(service.error).isInstanceOfSatisfying(GrpcException.class, e -> assertThat(e.status())
+                .isEqualTo(GrpcStatus.RESOURCE_EXHAUSTED));
     }
 
     private void useMethodType(final ServiceInterface.MethodType type) {

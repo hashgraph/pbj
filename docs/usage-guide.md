@@ -575,16 +575,31 @@ remain the caller's responsibility.
 
 ## gRPC Services
 
-PBJ's gRPC implementation runs on Helidon's HTTP/2 stack with no `io.grpc` dependency. For architecture details, see [architecture.md](architecture.md#grpc-architecture).
+PBJ's gRPC implementation has no `io.grpc` dependency and runs on one of two HTTP/2 transports, Helidon or Netty. Services and generated client stubs are the same for both. For architecture details, see [architecture.md](architecture.md#grpc-architecture).
+
+### Choosing a Transport
+
+| | Helidon | Netty |
+|---|---|---|
+| Server module | `pbj-grpc-helidon` | `pbj-grpc-netty` |
+| Client module | `pbj-grpc-client-helidon` | `pbj-grpc-client-netty` |
+| Configuration | Helidon `WebServer`/`WebClient` builders and config | Plain PBJ builders (`PbjNettyServer`, `PbjListener`, `PbjNettyGrpcClient`) |
+| Application callbacks | On each stream's virtual thread | On a platform-thread pool by default; on the event loop with `CallbackMode.DIRECT` |
+| Plain HTTP endpoints | Helidon `HttpRouting` | `PbjListener.Builder.httpRoute` (HTTP/1.1 and HTTP/2) |
+| Client connection | Connects once | Reconnects on the next call after the connection is lost |
+
+Both transports run the same call core from `pbj-grpc-common`, so a service behaves the same on either. Use Netty for new code, and for applications that already use Netty or want to avoid Helidon; Helidon support stays. To move an existing Helidon or `grpc-netty` setup, see the [Netty migration guide](netty-migration-guide.md).
 
 ### Dependencies
 
 ```kotlin
-// Server
+// Server: Helidon or Netty
 implementation("com.hedera.pbj:pbj-grpc-helidon:<version>")
+implementation("com.hedera.pbj:pbj-grpc-netty:<version>")
 
-// Client
+// Client: Helidon or Netty
 implementation("com.hedera.pbj:pbj-grpc-client-helidon:<version>")
+implementation("com.hedera.pbj:pbj-grpc-client-netty:<version>")
 ```
 
 ### Implementing a Service
@@ -736,6 +751,8 @@ public Pipeline<? super Bytes> open(
 
 ### Starting a Server
 
+On Helidon:
+
 ```java
 WebServer.builder()
         .port(8080)
@@ -745,6 +762,35 @@ WebServer.builder()
         .build()
         .start();
 ```
+
+On Netty, a server has one or more listeners, each a bound socket with its own services:
+
+```java
+PbjNettyServer server = PbjNettyServer.builder()
+        .listener(PbjListener.builder("public")
+                .bind(new InetSocketAddress(8080))
+                .service(new GreeterServiceImpl())
+                .service(new AnotherServiceImpl())
+                .maxMessageSizeBytes(4 * 1024 * 1024)   // for services added without their own options
+                .httpRoute("/healthz/livez", request -> HttpRouteResponse.ok("OK"))
+                .build())
+        .listener(PbjListener.builder("operator")
+                .bind(new InetSocketAddress("localhost", 8081))
+                .service(new OperatorServiceImpl())
+                .build())
+        .build();
+server.start();                        // throws UncheckedIOException if a port cannot be bound
+int port = server.port("public");      // the bound port, useful with port 0
+// ...
+server.stop(Duration.ofSeconds(5));    // GOAWAY, let open calls finish for up to 5 seconds, then close
+```
+
+By default, service callbacks run on a pool of platform threads owned by the server, so they may block. Services that
+never block can run directly on Netty's event loop for the lowest latency, with
+`.callbackMode(CallbackMode.DIRECT)` on the server builder or a listener. Either way, the response
+`Flow.Subscription.cancel()` may be called on the event loop when a call is cancelled or its deadline passes, so it
+must be fast and non-blocking. TLS, HTTP/2, socket and keepalive settings are on the listener; see the
+[`pbj-grpc-netty` README](../pbj-core/pbj-grpc-netty/README.md).
 
 ### Serving gRPC-Web for Browsers
 
@@ -761,6 +807,23 @@ WebServer.builder()
 ```
 
 Native gRPC requests (`application/grpc*`) still go to `PbjRouting`; requests with an `application/grpc-web*` content type fall through to the `HttpRouting`.
+
+On Netty, enable gRPC-Web on a listener; it serves that listener's services, over HTTP/1.1 and HTTP/2, with the same
+defaults and limits as `PbjGrpcWebService`:
+
+```java
+PbjListener.builder("public")
+        .bind(new InetSocketAddress(8080))
+        .service(service)
+        .grpcWeb(PbjGrpcWebConfig.builder()
+                .allowedOrigins("https://explorer.example.com")
+                .allowedHeaders("x-my-metadata")
+                .build())
+        .build();
+```
+
+The Netty gRPC-Web server is event-driven, without a thread per call, and applies the same flow control as native
+gRPC. The rest of this section describes the Helidon `PbjGrpcWebService`.
 
 Use the builder for cross-origin access and limits:
 
@@ -835,12 +898,38 @@ Compression is negotiated automatically — the server selects the best algorith
 
 ### Creating a Client
 
+On Helidon, the client wraps a Helidon `WebClient`:
+
 ```java
-PbjGrpcClient grpcClient = PbjGrpcClient.builder()
-        .host("localhost")
-        .port(8080)
-        .build();
+Tls tls = Tls.builder().enabled(false).build();
+WebClient webClient = WebClient.builder().baseUri("http://localhost:8080").tls(tls).build();
+GrpcClient grpcClient = new PbjGrpcClient(webClient, new PbjGrpcClientConfig(
+        Duration.ofSeconds(10),            // readTimeout
+        tls,
+        Optional.empty(),                  // authority
+        "application/grpc",                // content type
+        GrpcCompression.IDENTITY,          // request encoding
+        GrpcCompression.getDecompressorNames(),
+        Codec.DEFAULT_MAX_SIZE,            // maxSize: the largest field of a reply
+        Codec.DEFAULT_MAX_SIZE * 5));      // maxIncomingBufferSize
 ```
+
+On Netty:
+
+```java
+GrpcClient grpcClient = PbjNettyGrpcClient.builder()
+        .target("localhost", 8080)
+        .tls(PbjClientTls.disabled())            // or system(), of(SSLContext), insecureTrustAll()
+        .encoding("zstd")                        // request compression
+        .maxIncomingMessageSize(8 * 1024 * 1024) // the largest reply message
+        .maxFieldSize(Codec.DEFAULT_MAX_SIZE)    // the largest field of a reply, as the Helidon client's maxSize
+        .keepAlive(Duration.ofSeconds(30), Duration.ofSeconds(10))
+        .build();                                // connects on the first call
+```
+
+The Netty client is safe to share between threads; all calls are streams on one HTTP/2 connection, which is opened
+again after it is lost. Replies are delivered on the client's own thread pool by default. `close()` cancels open
+calls, which get `onError(GrpcException(CANCELLED))`.
 
 ### Making Unary Calls
 
@@ -881,6 +970,26 @@ Pipeline<SubscribeStreamResponse> handler = new Pipeline<>() {
     }
 };
 ```
+
+### Cancelling a Call and Setting a Deadline
+
+Generated stubs keep their `GrpcCall` private. To cancel a call, or give it a deadline, create the call on the
+`GrpcClient` directly. Both clients support this:
+
+```java
+GrpcCall<SubscribeStreamRequest, SubscribeStreamResponse> call = grpcClient.createCall(
+        "org.hiero.block.api.BlockStreamSubscribeService/subscribeBlockStream",
+        SubscribeStreamRequest.PROTOBUF,
+        SubscribeStreamResponse.PROTOBUF,
+        handler,                       // the Pipeline above
+        Map.of(),                      // metadata
+        Duration.ofMinutes(5));        // deadline, sent as grpc-timeout; null for none
+call.sendRequest(request, true);       // true: the last request message
+// ...
+call.cancel();                         // handler.onError(GrpcException(CANCELLED))
+```
+
+When the deadline passes, the stream is reset and the pipeline gets `onError(GrpcException(DEADLINE_EXCEEDED))`.
 
 ## Unparsed Types Pattern
 

@@ -12,7 +12,10 @@ For full documentation, see [docs/](docs/) and [architecture](docs/architecture.
 
 Two independent top-level Gradle projects. See [architecture.md](docs/architecture.md) for module details and dependency graph.
 
-- **`pbj-core/`** — Main library: compiler, runtime, gRPC server/client/common, dependency BOM
+- **`pbj-core/`** — Main library: compiler, runtime, gRPC servers and clients, dependency BOM. gRPC modules:
+  `pbj-grpc-common` (transport-neutral call cores, no Helidon or Netty), `pbj-grpc-helidon` and
+  `pbj-grpc-client-helidon` (Helidon transport), `pbj-grpc-netty` and `pbj-grpc-client-netty` (Netty transport),
+  `pbj-grpc-helidon-config`
 - **`pbj-integration-tests/`** — Generates code from Hiero protobufs, runs 100k+ tests, JMH benchmarks, fuzz tests
 
 ## Build Commands
@@ -38,6 +41,7 @@ cd pbj-core
 cd pbj-integration-tests
 ./gradlew build                 # Generates code + runs 100k+ tests
 ./gradlew jmh                  # JMH benchmarks
+./gradlew jmhGrpc -PjmhArgs="PbjGrpcBench -wi 1 -i 2 -f 1"   # gRPC transport benchmarks
 ```
 
 ## Code Style
@@ -61,7 +65,7 @@ cd pbj-integration-tests
 - **Java 25** (Temurin), full JPMS module system
 - **Gradle 9.1.0** with Kotlin DSL
 - **ANTLR 4.13.2** for protobuf grammar parsing
-- **Helidon 4.4.0** for HTTP/2 and gRPC
+- **Helidon 4.5** and **Netty 4.2** for HTTP/2 and gRPC (two transports; no `io.grpc` in main code)
 - **JUnit 5**, Mockito, AssertJ for testing
 
 ## Key Design Principles
