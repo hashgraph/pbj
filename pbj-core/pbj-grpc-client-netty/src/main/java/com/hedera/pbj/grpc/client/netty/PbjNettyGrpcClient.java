@@ -109,7 +109,8 @@ public final class PbjNettyGrpcClient implements GrpcClient {
                 builder.contentType,
                 builder.encoding,
                 builder.acceptEncodings,
-                builder.maxIncomingMessageSize);
+                builder.maxIncomingMessageSize,
+                builder.maxFieldSize);
         final Class<? extends Channel> channelClass;
         if (builder.eventLoopGroup != null) {
             this.group = builder.eventLoopGroup;
@@ -255,6 +256,7 @@ public final class PbjNettyGrpcClient implements GrpcClient {
         private Duration keepAliveTimeout;
 
         private int maxIncomingMessageSize = 4 * 1024 * 1024;
+        private int maxFieldSize = Codec.DEFAULT_MAX_SIZE;
         private Duration writeTimeout = Duration.ofSeconds(10);
         private int maxPendingOutboundBytesPerStream = 4 * 1024 * 1024;
 
@@ -483,6 +485,24 @@ public final class PbjNettyGrpcClient implements GrpcClient {
                 throw new IllegalArgumentException("maxIncomingMessageSize must be positive");
             }
             this.maxIncomingMessageSize = bytes;
+            return this;
+        }
+
+        /**
+         * Set the largest length-delimited field (string, bytes, embedded message or packed repeated field) of a reply,
+         * passed to the reply codec as its maximum size; a reply with a larger field fails the call with
+         * {@code INTERNAL}. The same setting as the Helidon client's {@code maxSize}. Default
+         * {@link Codec#DEFAULT_MAX_SIZE}.
+         *
+         * @param bytes the maximum field size
+         * @return this builder
+         */
+        @NonNull
+        public Builder maxFieldSize(final int bytes) {
+            if (bytes <= 0) {
+                throw new IllegalArgumentException("maxFieldSize must be positive");
+            }
+            this.maxFieldSize = bytes;
             return this;
         }
 

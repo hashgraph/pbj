@@ -4,13 +4,20 @@ package com.hedera.pbj.grpc.client.netty;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.netty.Http2Settings;
 import com.hedera.pbj.grpc.netty.PbjListener;
 import com.hedera.pbj.grpc.netty.PbjNettyServer;
 import com.hedera.pbj.grpc.netty.PbjTlsConfig;
+import com.hedera.pbj.runtime.Codec;
+import com.hedera.pbj.runtime.ParseException;
 import com.hedera.pbj.runtime.grpc.GrpcCall;
+import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
+import com.hedera.pbj.runtime.io.ReadableSequentialData;
+import com.hedera.pbj.runtime.io.WritableSequentialData;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
+import com.hedera.pbj.runtime.io.buffer.RandomAccessData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import greeter.GreeterGrpc;
 import greeter.HelloReply;
@@ -39,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import javax.net.ssl.SSLContext;
@@ -338,6 +346,33 @@ class NettyGrpcClientTest {
     }
 
     @Test
+    void messagesLargerThanTheFlowControlWindowsArrive() throws Exception {
+        final int window = 16 * 1024;
+        final GrpcServiceOptions largeRequests = new GrpcServiceOptions(
+                GrpcCompression.IDENTITY, GrpcServiceOptions.DEFAULT.acceptEncodings(), 1024 * 1024, Map.of(), null);
+        final PbjNettyServer server = startServer(
+                listenerBuilder()
+                        .service(greeter, largeRequests)
+                        .http2(Http2Settings.builder().initialWindowSize(window).build()),
+                serverBuilder -> {});
+        final PbjNettyGrpcClient client = client(server, builder -> builder.initialWindowSize(window));
+        // Both the request and the reply are many times larger than the stream windows.
+        final String name = "a".repeat(10 * window);
+
+        assertThat(unaryCall(client, request(name)).awaitSuccess()).containsExactly("Hello " + name);
+    }
+
+    @Test
+    void maxFieldSizeIsPassedToTheReplyCodec() throws Exception {
+        final PbjNettyServer server = startServer(listener -> {});
+        final int maxFieldSize = 3 * Codec.DEFAULT_MAX_SIZE;
+
+        assertThat(replyCodecMaxSize(client(server, builder -> {}))).isEqualTo(Codec.DEFAULT_MAX_SIZE);
+        assertThat(replyCodecMaxSize(client(server, builder -> builder.maxFieldSize(maxFieldSize))))
+                .isEqualTo(maxFieldSize);
+    }
+
+    @Test
     void insecureTrustAll() throws Exception {
         final PbjNettyGrpcClient client =
                 client(startTlsServer(), builder -> builder.tls(PbjClientTls.insecureTrustAll()));
@@ -394,6 +429,51 @@ class NettyGrpcClientTest {
     private static GrpcCall<HelloRequest, HelloReply> call(
             final PbjNettyGrpcClient client, final String method, final Pipeline<HelloReply> replies) {
         return client.createCall(method, ProtoCodec.REQUEST, ProtoCodec.REPLY, replies, Map.of());
+    }
+
+    /** Make a unary call and return the {@code maxSize} the client passed to the reply codec. */
+    private static int replyCodecMaxSize(final PbjNettyGrpcClient client) throws Exception {
+        final AtomicInteger maxSize = new AtomicInteger(-1);
+        final Codec<HelloReply> replyCodec = new Codec<>() {
+            @NonNull
+            @Override
+            protected HelloReply parseImpl(
+                    @NonNull final ReadableSequentialData input,
+                    final boolean strictMode,
+                    final boolean parseUnknownFields,
+                    final int maxDepth,
+                    final int maxFieldSize)
+                    throws ParseException {
+                maxSize.set(maxFieldSize);
+                return ProtoCodec.REPLY.parse(input);
+            }
+
+            @Override
+            protected void writeImpl(@NonNull final HelloReply item, @NonNull final WritableSequentialData output) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            protected long writeImpl(
+                    @NonNull final HelloReply item, @NonNull final RandomAccessData output, final long offset) {
+                throw new UnsupportedOperationException();
+            }
+
+            @Override
+            public int measureRecord(final HelloReply item) {
+                return item.getSerializedSize();
+            }
+
+            @Override
+            public HelloReply getDefaultInstance() {
+                return HelloReply.getDefaultInstance();
+            }
+        };
+        final Replies replies = new Replies();
+        client.createCall(SAY_HELLO, ProtoCodec.REQUEST, replyCodec, replies, Map.of())
+                .sendRequest(PBJ, true);
+        assertThat(replies.awaitSuccess()).containsExactly("Hello PBJ");
+        return maxSize.get();
     }
 
     private static Replies unaryCall(final PbjNettyGrpcClient client, final HelloRequest request) {
