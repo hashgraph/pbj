@@ -28,7 +28,7 @@ public interface ServerStreamTransport {
      * Wait until the stream can accept more response data, for backpressure. Called by {@link GrpcServerCall} on the
      * thread of the application's {@code onNext}, before {@link #sendMessage}, holding no lock. May block on other
      * threads, for example until writable or until a write timeout fails the stream. Must return immediately when
-     * called on the transport's own thread, such as a Netty event loop.
+     * called on a thread that must never block, such as any Netty event loop, not only the stream's own.
      */
     void awaitWritable();
 

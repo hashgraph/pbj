@@ -36,7 +36,8 @@ import java.util.concurrent.locks.LockSupport;
  * which runs it at once on the event loop, or queues it for the event loop in order. Outbound backpressure counts the
  * bytes of response messages not yet written to the socket. Application threads wait in {@link #awaitWritable()}
  * while that count is above the per-stream limit, and the stream is cancelled if one waits longer than the write
- * timeout. On the event loop nothing waits; the stream is cancelled if the count passes twice the limit.
+ * timeout. On any Netty event loop, this stream's or another's, nothing waits; the stream is cancelled if the
+ * count passes twice the limit.
  *
  * <p>Cancelling the call has two parts. The call is ended as cancelled at once, wherever the cancellation is found,
  * so a later completion by the application cannot win. Telling the application (the response subscription's
@@ -168,7 +169,7 @@ final class NettyServerStream implements ServerStreamTransport {
 
     @Override
     public void awaitWritable() {
-        if (eventLoop.inEventLoop() || !mustWait()) {
+        if (NettyThreads.isEventLoop() || !mustWait()) {
             return;
         }
         final Thread current = Thread.currentThread();
@@ -209,7 +210,7 @@ final class NettyServerStream implements ServerStreamTransport {
         final int length = (int) payload.length();
         final int size = GrpcDeframer.PREFIX_LENGTH + length;
         final long pending = pendingBytes.addAndGet(size);
-        if (pending > 2 * maxPendingBytes && eventLoop.inEventLoop()) {
+        if (pending > 2 * maxPendingBytes && NettyThreads.isEventLoop()) {
             // The event loop cannot wait, and the reader is far behind: give up on this stream.
             pendingBytes.addAndGet(-size);
             fail();
@@ -235,7 +236,7 @@ final class NettyServerStream implements ServerStreamTransport {
         final ByteBuf buf = web.message(handler.alloc(), payload, compressed);
         final int size = buf.readableBytes();
         final long pending = pendingBytes.addAndGet(size);
-        if (pending > 2 * maxPendingBytes && eventLoop.inEventLoop()) {
+        if (pending > 2 * maxPendingBytes && NettyThreads.isEventLoop()) {
             buf.release();
             pendingBytes.addAndGet(-size);
             fail();
@@ -331,7 +332,7 @@ final class NettyServerStream implements ServerStreamTransport {
 
     /**
      * The reader is too slow: end the call as cancelled and reset the stream. Nothing more is written. On an
-     * application thread the application is told there. On the event loop, telling it is deferred, so application
+     * application thread the application is told there. On any Netty event loop, telling it is deferred, so application
      * code is not re-entered from inside its own {@code onNext}, and in offload modes it runs on the callback
      * executor.
      */
@@ -343,7 +344,7 @@ final class NettyServerStream implements ServerStreamTransport {
         if (notifyApp == null) {
             return;
         }
-        if (!eventLoop.inEventLoop()) {
+        if (!NettyThreads.isEventLoop()) {
             notifyApp.run();
         } else if (direct) {
             eventLoop.execute(notifyApp);

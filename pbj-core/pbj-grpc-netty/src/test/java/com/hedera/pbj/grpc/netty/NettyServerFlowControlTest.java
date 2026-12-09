@@ -297,6 +297,78 @@ class NettyServerFlowControlTest {
     }
 
     /**
+     * A DIRECT handler running on connection A's event loop relays into a slow stream on connection B, served by
+     * another event loop. Loop A must never park waiting for B's reader: B's stream is reset once it is more than
+     * twice the limit behind, at once rather than after the write timeout, and connection A stays responsive.
+     */
+    @Test
+    void foreignEventLoopWriterNeverParks() throws Exception {
+        final AtomicReference<Pipeline<? super Bytes>> slowReplies = new AtomicReference<>();
+        final CompletableFuture<String> slowLoop = new CompletableFuture<>();
+        final CompletableFuture<String> relayLoop = new CompletableFuture<>();
+        final CompletableFuture<Long> relayNanos = new CompletableFuture<>();
+        final ByteService service = new ByteService((method, options, replies) -> {
+            if (method == ByteMethod.serverStream) {
+                // Direct mode: opened on connection B's event loop. Held open; written to only by the relay.
+                slowLoop.complete(Thread.currentThread().getName());
+                slowReplies.set(replies);
+                return hold(replies);
+            }
+            final TestPipeline pipeline = new TestPipeline(
+                    request -> {
+                        // Direct mode: this runs on connection A's event loop.
+                        relayLoop.complete(Thread.currentThread().getName());
+                        final long start = System.nanoTime();
+                        for (int i = 0; i < 100; i++) {
+                            slowReplies.get().onNext(Bytes.wrap(new byte[64 * KIB]));
+                        }
+                        relayNanos.complete(System.nanoTime() - start);
+                        replies.onNext(request);
+                        replies.onComplete();
+                    },
+                    () -> {});
+            replies.onSubscribe(pipeline.subscription());
+            return pipeline;
+        });
+        // Two worker loops: the two connections are given to different loops in turn.
+        final PbjNettyServer server = servers.start(
+                listener -> listener.service(service)
+                        .callbackMode(CallbackMode.DIRECT)
+                        .connection(ConnectionSettings.builder()
+                                .maxPendingOutboundBytesPerStream(256 * KIB)
+                                .writeTimeout(Duration.ofSeconds(10))
+                                .build()),
+                builder -> builder.eventLoops(NettyEventLoops.owned(NettyTransport.NIO, 1, 2)));
+        try (RawHttp2Client clientB = new RawHttp2Client(server.port(TestServers.LISTENER));
+                RawHttp2Client clientA = new RawHttp2Client(server.port(TestServers.LISTENER))) {
+            clientB.autoWindowUpdate(false);
+            final RawHttp2Client.StreamResult slow = clientB.headers(
+                    1, RawHttp2Client.grpcHeaders(path(ByteMethod.serverStream), "application/grpc"), false);
+            clientB.data(1, RawHttp2Client.grpcFrame(HELLO), true);
+            slowLoop.get(5, TimeUnit.SECONDS);
+
+            final long start = System.nanoTime();
+            final RawHttp2Client.StreamResult relay =
+                    clientA.headers(1, RawHttp2Client.grpcHeaders(path(ByteMethod.unary), "application/grpc"), false);
+            clientA.data(1, RawHttp2Client.grpcFrame(HELLO), true);
+            clientA.ping(7).get(5, TimeUnit.SECONDS);
+            final Duration pingTime = Duration.ofNanos(System.nanoTime() - start);
+
+            assertThat(relayLoop.get(5, TimeUnit.SECONDS))
+                    .startsWith("pbj-netty-worker")
+                    .isNotEqualTo(slowLoop.get());
+            // Parking would hold loop A for the 10 s write timeout.
+            assertThat(Duration.ofNanos(relayNanos.get(5, TimeUnit.SECONDS))).isLessThan(Duration.ofSeconds(2));
+            assertThat(pingTime).isLessThan(Duration.ofSeconds(2));
+            assertThat(slow.rst.get(2, TimeUnit.SECONDS)).isEqualTo(Http2Error.CANCEL.code());
+            assertThat(opened.getFirst().subscriptionCancelled.await(2, TimeUnit.SECONDS))
+                    .isTrue();
+            relay.done.get(5, TimeUnit.SECONDS);
+            assertThat(relay.last().get("grpc-status").toString()).isEqualTo("0");
+        }
+    }
+
+    /**
      * Two application threads writing to one stream under backpressure both wait and are both woken as the reader
      * catches up. The reader is slow for longer than the write timeout, but each wait is short, so the stream is never
      * reset.

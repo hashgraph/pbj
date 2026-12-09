@@ -5,8 +5,8 @@ import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.WARNING;
 import static java.util.Objects.requireNonNull;
 
+import com.hedera.pbj.grpc.common.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
-import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServerCall;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;

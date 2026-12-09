@@ -4,7 +4,7 @@ package com.hedera.pbj.grpc.netty.internal;
 import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
 import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import edu.umd.cs.findbugs.annotations.NonNull;

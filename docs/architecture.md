@@ -197,7 +197,8 @@ The protocol logic lives once, in `pbj-grpc-common`, and each transport is a thi
                       ServiceInterface / GrpcClient / GrpcCall / Pipeline   (pbj-runtime)
                                              │
               pbj-grpc-common (no Helidon, no Netty)
-              ├── server: GrpcRouter, GrpcServerCall, GrpcWebServerCall, GrpcServiceOptions, GrpcTimeout
+              ├── shared: GrpcTimeout, DeadlineScheduler, GrpcRequestHeaders, GrpcHeaderNames
+              ├── server: GrpcRouter, GrpcServerCall, GrpcWebServerCall, GrpcServiceOptions
               │           └── ServerStreamTransport   ◄── implemented by each server adapter
               ├── client: GrpcClientCall, GrpcClientCallConfig
               │           └── ClientStreamTransport   ◄── implemented by each client adapter

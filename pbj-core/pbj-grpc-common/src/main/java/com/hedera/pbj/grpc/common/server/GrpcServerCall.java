@@ -5,9 +5,12 @@ import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.INFO;
 import static java.util.Objects.requireNonNull;
 
+import com.hedera.pbj.grpc.common.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcTimeout;
 import com.hedera.pbj.grpc.common.InboundCredit;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
@@ -157,7 +160,7 @@ public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
         this.singleRequest =
                 type == ServiceInterface.MethodType.UNARY || type == ServiceInterface.MethodType.SERVER_STREAMING;
         this.maxMessageSizeBytes = route.options().maxMessageSizeBytesFor(route.methodName());
-        this.pipelines = new CallPipelines("gRPC call " + path());
+        this.pipelines = new CallPipelines("gRPC call", route);
     }
 
     /**

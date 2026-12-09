@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.grpc.helidon;
 
-import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
+import com.hedera.pbj.grpc.common.DeadlineScheduler;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.util.concurrent.ScheduledFuture;

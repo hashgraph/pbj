@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.hedera.pbj.grpc.common.server;
+package com.hedera.pbj.grpc.common;
 
 import edu.umd.cs.findbugs.annotations.Nullable;
 import java.util.List;

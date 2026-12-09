@@ -29,8 +29,11 @@ final class CallPipelines {
         public void cancel() {}
     };
 
-    /** Describes the call in log messages, such as {@code "gRPC call /pkg.Service/Method"}. */
-    private final String description;
+    /** The kind of call in log messages, such as {@code "gRPC call"}. */
+    private final String kind;
+
+    /** The call's route, for log messages. */
+    private final GrpcRouter.Route route;
 
     /** The application's response subscription, or {@link #CANCELLED}. */
     private final AtomicReference<Flow.Subscription> subscription = new AtomicReference<>();
@@ -47,12 +50,21 @@ final class CallPipelines {
     private Throwable pendingError;
 
     /**
-     * Create the pipelines of a call.
+     * Create the pipelines of a call. The call's description for log messages is built only when one is logged, so
+     * creating the pipelines allocates no text.
      *
-     * @param description describes the call in log messages
+     * @param kind the kind of call in log messages, such as {@code "gRPC call"}; a constant
+     * @param route the call's route
      */
-    CallPipelines(@NonNull final String description) {
-        this.description = requireNonNull(description);
+    CallPipelines(@NonNull final String kind, @NonNull final GrpcRouter.Route route) {
+        this.kind = requireNonNull(kind);
+        this.route = requireNonNull(route);
+    }
+
+    /** Describe the call in a log message, such as {@code "gRPC call /pkg.Service/Method"}. */
+    @NonNull
+    private String description() {
+        return kind + " /" + route.serviceName() + "/" + route.methodName();
     }
 
     /**
@@ -78,7 +90,9 @@ final class CallPipelines {
             try {
                 previous.cancel();
             } catch (final RuntimeException e) {
-                LOGGER.log(DEBUG, "Response subscription failed to cancel for " + description, e);
+                if (LOGGER.isLoggable(DEBUG)) {
+                    LOGGER.log(DEBUG, "Response subscription failed to cancel for " + description(), e);
+                }
             }
         }
     }
@@ -137,7 +151,9 @@ final class CallPipelines {
         try {
             app.onError(error);
         } catch (final RuntimeException e) {
-            LOGGER.log(DEBUG, "Service failed to handle an error for " + description, e);
+            if (LOGGER.isLoggable(DEBUG)) {
+                LOGGER.log(DEBUG, "Service failed to handle an error for " + description(), e);
+            }
         }
     }
 }

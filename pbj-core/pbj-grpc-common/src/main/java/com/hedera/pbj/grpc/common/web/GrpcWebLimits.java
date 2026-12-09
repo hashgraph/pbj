@@ -3,8 +3,8 @@ package com.hedera.pbj.grpc.common.web;
 
 import static java.util.Objects.requireNonNull;
 
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
-import com.hedera.pbj.grpc.common.server.GrpcTimeout;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcTimeout;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import java.time.Duration;

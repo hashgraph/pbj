@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.hedera.pbj.grpc.common.server;
+package com.hedera.pbj.grpc.common;
 
 /** Schedules call deadlines. Implemented by each transport, for example on a timer thread or an event loop. */
 public interface DeadlineScheduler {

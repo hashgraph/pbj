@@ -47,8 +47,8 @@ import java.util.concurrent.locks.LockSupport;
  * <p>Send methods may be called from any thread and never block: each becomes an event loop task, submitted in call
  * order, so writes keep their order. Outbound backpressure works as in {@link NettyServerStream}: application threads
  * wait in {@link #awaitWritable()} while the bytes not yet written to the socket are above the limit, and the call is
- * cancelled and the connection closed if one waits longer than the write timeout; on the event loop nothing waits, and
- * the call fails if the pending bytes pass twice the limit.
+ * cancelled and the connection closed if one waits longer than the write timeout; on any Netty event loop nothing
+ * waits, and the call fails if the pending bytes pass twice the limit.
  */
 final class GrpcWebHttp1Stream implements ServerStreamTransport {
     private static final System.Logger LOGGER = System.getLogger(GrpcWebHttp1Stream.class.getName());
@@ -197,7 +197,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
 
     @Override
     public void awaitWritable() {
-        if (eventLoop.inEventLoop() || !mustWait()) {
+        if (NettyThreads.isEventLoop() || !mustWait()) {
             return;
         }
         final Thread current = Thread.currentThread();
@@ -235,7 +235,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
         final ByteBuf buf = format.message(ctx.alloc(), payload, compressed);
         final int size = buf.readableBytes();
         final long pending = pendingBytes.addAndGet(size);
-        if (pending > 2 * maxPendingBytes && eventLoop.inEventLoop()) {
+        if (pending > 2 * maxPendingBytes && NettyThreads.isEventLoop()) {
             // The event loop cannot wait, and the reader is far behind: give up on this call.
             buf.release();
             pendingBytes.addAndGet(-size);
@@ -390,7 +390,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
 
     /**
      * The reader is too slow: end the call as cancelled and close the connection. On an application thread the
-     * application is told there; on the event loop it is told later, on the callback executor in offload modes.
+     * application is told there; on any Netty event loop it is told later, on the callback executor in offload modes.
      */
     private void fail() {
         markClosed();
@@ -399,7 +399,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
         if (notifyApp == null) {
             return;
         }
-        if (!eventLoop.inEventLoop()) {
+        if (!NettyThreads.isEventLoop()) {
             notifyApp.run();
         } else if (direct) {
             eventLoop.execute(notifyApp);

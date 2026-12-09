@@ -4,9 +4,9 @@ package com.hedera.pbj.grpc.client.netty.internal;
 import static java.lang.System.Logger.Level.DEBUG;
 import static java.util.Objects.requireNonNull;
 
+import com.hedera.pbj.grpc.common.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.client.GrpcClientCall;
 import com.hedera.pbj.grpc.common.client.GrpcClientCallConfig;
-import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.runtime.Codec;
 import com.hedera.pbj.runtime.grpc.GrpcCall;

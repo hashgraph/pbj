@@ -3,7 +3,7 @@ package com.hedera.pbj.grpc.netty.internal;
 
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
 import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
 import com.hedera.pbj.grpc.common.web.GrpcWebCors;
 import com.hedera.pbj.grpc.common.web.GrpcWebNegotiation;

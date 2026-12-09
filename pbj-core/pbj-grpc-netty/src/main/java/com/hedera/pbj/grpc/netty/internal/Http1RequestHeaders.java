@@ -3,7 +3,7 @@ package com.hedera.pbj.grpc.netty.internal;
 
 import static java.util.Objects.requireNonNull;
 
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import io.netty.handler.codec.http.HttpHeaders;

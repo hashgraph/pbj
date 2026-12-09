@@ -4,7 +4,7 @@ package com.hedera.pbj.grpc.common.web;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.GrpcRequestHeaders;
 import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
