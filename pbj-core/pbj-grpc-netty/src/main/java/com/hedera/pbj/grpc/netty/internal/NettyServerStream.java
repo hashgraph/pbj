@@ -25,8 +25,10 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * The Netty side of one gRPC server stream. Owned by the connection's {@link GrpcHttp2Handler} and driven by a
- * {@link GrpcServerCall}.
+ * The Netty side of one gRPC or gRPC-Web server stream. Owned by the connection's {@link GrpcHttp2Handler} and driven
+ * by a {@link GrpcServerCall} or a {@link GrpcWebCall}. A gRPC-Web stream writes its headers with CORS headers, its
+ * messages in the negotiated transfer mode, and its status as a final trailer frame in the body, or as a
+ * Trailers-Only response if it sent no message.
  *
  * <p>Send methods may be called from any thread and never block: work for the event loop is handed to the handler,
  * which runs it at once on the event loop, or queues it for the event loop in order. Outbound backpressure counts the
@@ -51,6 +53,10 @@ final class NettyServerStream implements ServerStreamTransport {
     private final long maxPendingBytes;
     private final long writeTimeoutNanos;
 
+    /** The gRPC-Web response format, or null for native gRPC. */
+    @Nullable
+    private final GrpcWebFormat web;
+
     /** Bytes of response messages handed to Netty and not yet written to the socket, or dropped. */
     private final AtomicLong pendingBytes = new AtomicLong();
 
@@ -65,8 +71,11 @@ final class NettyServerStream implements ServerStreamTransport {
     /** Set once the stream is closed, reset or failed; nothing more is written. */
     private volatile boolean closed;
 
+    /** Set once the trailers are queued; no message follows them, so writers stop waiting. */
+    private volatile boolean trailersQueued;
+
     /** The call; set on the event loop before the call starts. */
-    private volatile GrpcServerCall call;
+    private volatile StreamCall call;
 
     /**
      * Create a stream.
@@ -83,6 +92,27 @@ final class NettyServerStream implements ServerStreamTransport {
             @NonNull final Executor callbackExecutor,
             final long maxPendingBytes,
             final long writeTimeoutNanos) {
+        this(handler, stream, callbackExecutor, maxPendingBytes, writeTimeoutNanos, null);
+    }
+
+    /**
+     * Create a stream.
+     *
+     * @param handler the connection's handler
+     * @param stream the HTTP/2 stream
+     * @param callbackExecutor the executor for the call's application callbacks
+     * @param maxPendingBytes the outbound bytes above which application writes wait
+     * @param writeTimeoutNanos how long an application write may wait before the stream is cancelled
+     * @param web the gRPC-Web response format, or null for native gRPC
+     */
+    NettyServerStream(
+            @NonNull final GrpcHttp2Handler handler,
+            @NonNull final Http2Stream stream,
+            @NonNull final Executor callbackExecutor,
+            final long maxPendingBytes,
+            final long writeTimeoutNanos,
+            @Nullable final GrpcWebFormat web) {
+        this.web = web;
         this.handler = requireNonNull(handler);
         this.stream = requireNonNull(stream);
         this.eventLoop = handler.eventLoop();
@@ -93,7 +123,7 @@ final class NettyServerStream implements ServerStreamTransport {
     }
 
     /** Start the call. Called on the event loop. */
-    void start(@NonNull final GrpcServerCall serverCall) {
+    void start(@NonNull final StreamCall serverCall) {
         this.call = requireNonNull(serverCall);
         serverCall.start();
     }
@@ -110,7 +140,7 @@ final class NettyServerStream implements ServerStreamTransport {
      */
     void onClosed() {
         markClosed();
-        final GrpcServerCall current = call;
+        final StreamCall current = call;
         final Runnable notifyApp = current == null ? null : current.claimCancel(GrpcStatus.CANCELLED);
         if (notifyApp == null) {
             return;
@@ -128,13 +158,15 @@ final class NettyServerStream implements ServerStreamTransport {
     @Override
     public void sendHeaders(
             @NonNull final String contentType, @NonNull final String encoding, @NonNull final String acceptEncoding) {
-        final Http2Headers headers = NettyHeaders.responseHeaders(contentType, encoding, acceptEncoding);
+        final Http2Headers headers = web == null
+                ? NettyHeaders.responseHeaders(contentType, encoding, acceptEncoding)
+                : web.http2Headers(encoding, acceptEncoding);
         handler.write(new HeadersWrite(headers, false));
     }
 
     @Override
     public void awaitWritable() {
-        if (eventLoop.inEventLoop() || pendingBytes.get() <= maxPendingBytes || closed) {
+        if (eventLoop.inEventLoop() || !mustWait()) {
             return;
         }
         final Thread current = Thread.currentThread();
@@ -142,7 +174,7 @@ final class NettyServerStream implements ServerStreamTransport {
         // Register before checking again, so a write completing in between always wakes this thread.
         waiters.add(current);
         try {
-            while (pendingBytes.get() > maxPendingBytes && !closed) {
+            while (mustWait()) {
                 final long remaining = deadline - System.nanoTime();
                 if (remaining <= 0) {
                     fail();
@@ -159,10 +191,18 @@ final class NettyServerStream implements ServerStreamTransport {
         }
     }
 
+    /** Whether an application writer must wait: too many bytes are pending, and more may still be written. */
+    private boolean mustWait() {
+        return pendingBytes.get() > maxPendingBytes && !closed && !trailersQueued;
+    }
+
     @Override
     public boolean sendMessage(@NonNull final Bytes payload, final boolean compressed) {
         if (closed) {
             return false;
+        }
+        if (web != null) {
+            return sendWebMessage(payload, compressed);
         }
         final int length = (int) payload.length();
         final int size = GrpcDeframer.PREFIX_LENGTH + length;
@@ -188,13 +228,36 @@ final class NettyServerStream implements ServerStreamTransport {
         return true;
     }
 
+    /** Send a gRPC-Web message, base64 encoded in text mode. Backpressure counts the encoded bytes. */
+    private boolean sendWebMessage(@NonNull final Bytes payload, final boolean compressed) {
+        final ByteBuf buf = web.message(handler.alloc(), payload, compressed);
+        final int size = buf.readableBytes();
+        final long pending = pendingBytes.addAndGet(size);
+        if (pending > 2 * maxPendingBytes && eventLoop.inEventLoop()) {
+            buf.release();
+            pendingBytes.addAndGet(-size);
+            fail();
+            return false;
+        }
+        handler.write(new MessageWrite(buf, size));
+        return true;
+    }
+
     @Override
     public void sendTrailers(
             @NonNull final GrpcStatus status,
             @Nullable final String message,
             final boolean trailersOnly,
             final int httpStatus) {
-        handler.write(new HeadersWrite(NettyHeaders.trailers(status, message, trailersOnly, httpStatus), true));
+        trailersQueued = true;
+        wakeWaiters();
+        if (web == null) {
+            handler.write(new HeadersWrite(NettyHeaders.trailers(status, message, trailersOnly, httpStatus), true));
+        } else if (trailersOnly) {
+            handler.write(new HeadersWrite(web.http2TrailersOnly(status, message, httpStatus), true));
+        } else {
+            handler.write(new TrailerFrameWrite(web.trailerFrame(status, message)));
+        }
     }
 
     @Override
@@ -338,6 +401,30 @@ final class NettyServerStream implements ServerStreamTransport {
         public void abort() {
             buf.release();
             written(size);
+            super.abort();
+        }
+    }
+
+    /** The gRPC-Web trailer frame, which ends the stream; owns its buffer until written or dropped. */
+    private final class TrailerFrameWrite extends StreamWrite {
+        private final ByteBuf buf;
+
+        TrailerFrameWrite(@NonNull final ByteBuf buf) {
+            this.buf = buf;
+        }
+
+        @Override
+        public void run() {
+            if (canSend()) {
+                handler.writeData(stream.id(), buf, true, handler.newPromise());
+            } else {
+                buf.release();
+            }
+        }
+
+        @Override
+        public void abort() {
+            buf.release();
             super.abort();
         }
     }

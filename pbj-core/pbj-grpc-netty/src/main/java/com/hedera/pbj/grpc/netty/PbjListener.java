@@ -28,6 +28,7 @@ public final class PbjListener {
     private final ConnectionSettings connection;
     private final int maxMessageSizeBytes;
     private final PbjTlsConfig tls;
+    private final PbjGrpcWebConfig grpcWeb;
     private final GrpcRouter router;
     private final HttpRouteTable httpRoutes;
 
@@ -40,6 +41,7 @@ public final class PbjListener {
         this.connection = builder.connection;
         this.maxMessageSizeBytes = builder.maxMessageSizeBytes;
         this.tls = builder.tls;
+        this.grpcWeb = builder.grpcWeb;
         final GrpcRouter.Builder routes = GrpcRouter.builder();
         for (final Registration registration : builder.services) {
             routes.service(
@@ -150,6 +152,16 @@ public final class PbjListener {
         return tls;
     }
 
+    /**
+     * Get the gRPC-Web configuration.
+     *
+     * @return the configuration, or null if gRPC-Web is not served
+     */
+    @Nullable
+    public PbjGrpcWebConfig grpcWeb() {
+        return grpcWeb;
+    }
+
     /** Get the routes to this listener's services. */
     @NonNull
     GrpcRouter router() {
@@ -182,6 +194,7 @@ public final class PbjListener {
         private ConnectionSettings connection = ConnectionSettings.DEFAULT;
         private int maxMessageSizeBytes = ServiceInterface.RequestOptions.DEFAULT_MAX_MESSAGE_SIZE_BYTES;
         private PbjTlsConfig tls;
+        private PbjGrpcWebConfig grpcWeb;
 
         private Builder(@NonNull final String name) {
             requireNonNull(name, "name");
@@ -330,6 +343,19 @@ public final class PbjListener {
         @NonNull
         public Builder tls(@NonNull final PbjTlsConfig tls) {
             this.tls = requireNonNull(tls, "tls");
+            return this;
+        }
+
+        /**
+         * Serve gRPC-Web for this listener's services, over HTTP/1.1 and HTTP/2, next to native gRPC. Default: not
+         * served.
+         *
+         * @param grpcWeb the gRPC-Web configuration
+         * @return this builder
+         */
+        @NonNull
+        public Builder grpcWeb(@NonNull final PbjGrpcWebConfig grpcWeb) {
+            this.grpcWeb = requireNonNull(grpcWeb, "grpcWeb");
             return this;
         }
 

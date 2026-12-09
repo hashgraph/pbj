@@ -17,6 +17,7 @@ testModuleInfo {
     requires("java.net.http")
     requires("org.assertj.core")
     requires("org.junit.jupiter.api")
+    requires("org.junit.jupiter.params")
     requiresStatic("java.annotation")
 
     exportsTo("com.google.protobuf") // for test protobufs

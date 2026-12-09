@@ -6,7 +6,9 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelPipeline;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.HttpHeaders;
+import io.netty.handler.codec.http.HttpObject;
 import io.netty.handler.codec.http.HttpObjectAggregator;
+import io.netty.handler.codec.http.HttpRequest;
 import io.netty.handler.codec.http.HttpServerCodec;
 import io.netty.handler.codec.http.HttpServerUpgradeHandler;
 import io.netty.handler.codec.http2.Http2CodecUtil;
@@ -18,7 +20,8 @@ import java.util.Collection;
  * The handlers of an HTTP/1.1 connection: {@link HttpServerCodec}, then on plaintext connections an
  * {@link HttpServerUpgradeHandler} that switches to HTTP/2 ({@code Upgrade: h2c}) with a fresh
  * {@link GrpcHttp2Handler}, then an {@link HttpObjectAggregator} that limits request bodies to the listener's
- * {@code maxMessageSizeBytes} (answering {@code 413} past it), then the {@link Http1Handler}.
+ * {@code maxMessageSizeBytes} (answering {@code 413} past it), then the {@link Http1Handler}. gRPC-Web calls are not
+ * aggregated: their body is streamed to the call, which bounds it.
  *
  * <p>An upgrade request is answered {@code 101 Switching Protocols}; the HTTP/1.1 handlers are removed and the request
  * itself is served as HTTP/2 stream 1, so a gRPC call may arrive as the upgrade request.
@@ -64,9 +67,24 @@ final class Http1Pipeline {
                             maxBody));
             last = UPGRADE;
         }
-        pipeline.addAfter(
-                last, AGGREGATOR, new HttpObjectAggregator(listener.listener().maxMessageSizeBytes()));
+        pipeline.addAfter(last, AGGREGATOR, new Aggregator(listener));
         pipeline.addAfter(AGGREGATOR, HANDLER, new Http1Handler(listener));
+    }
+
+    /** Aggregates every request except gRPC-Web calls, which pass through as a request head and body chunks. */
+    private static final class Aggregator extends HttpObjectAggregator {
+        private final ListenerContext listener;
+
+        Aggregator(@NonNull final ListenerContext listener) {
+            super(listener.listener().maxMessageSizeBytes());
+            this.listener = listener;
+        }
+
+        @Override
+        protected boolean isStartMessage(final HttpObject msg) throws Exception {
+            return super.isStartMessage(msg)
+                    && !(msg instanceof final HttpRequest request && Http1Handler.isStreamedGrpcWeb(request, listener));
+        }
     }
 
     /**

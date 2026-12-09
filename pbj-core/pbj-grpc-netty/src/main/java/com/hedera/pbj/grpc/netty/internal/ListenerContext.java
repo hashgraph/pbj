@@ -28,6 +28,7 @@ import java.util.concurrent.Executor;
  * @param metrics the server's metrics listener
  * @param allocator the server's buffer allocator
  * @param tls the TLS setup of a TLS listener, or null for plaintext
+ * @param grpcWeb the listener's gRPC-Web state, or null if it does not serve gRPC-Web
  */
 public record ListenerContext(
         @NonNull PbjListener listener,
@@ -37,7 +38,8 @@ public record ListenerContext(
         @NonNull Executor routeExecutor,
         @NonNull GrpcMetrics metrics,
         @NonNull ByteBufAllocator allocator,
-        @Nullable Tls tls) {
+        @Nullable Tls tls,
+        @Nullable GrpcWebContext grpcWeb) {
     /**
      * The TLS setup of a listener.
      *
@@ -62,6 +64,39 @@ public record ListenerContext(
         requireNonNull(routeExecutor, "routeExecutor");
         requireNonNull(metrics, "metrics");
         requireNonNull(allocator, "allocator");
+    }
+
+    /**
+     * Create a context whose gRPC-Web state, with a new admission counter, comes from the listener's configuration.
+     *
+     * @param listener the listener configuration
+     * @param router the gRPC routes of the listener's services
+     * @param httpRoutes the listener's plain HTTP routes
+     * @param callbackExecutor the executor for application callbacks of services without their own executor
+     * @param routeExecutor where plain HTTP route handlers run
+     * @param metrics the server's metrics listener
+     * @param allocator the server's buffer allocator
+     * @param tls the TLS setup of a TLS listener, or null for plaintext
+     */
+    public ListenerContext(
+            @NonNull final PbjListener listener,
+            @NonNull final GrpcRouter router,
+            @NonNull final HttpRouteTable httpRoutes,
+            @NonNull final Executor callbackExecutor,
+            @NonNull final Executor routeExecutor,
+            @NonNull final GrpcMetrics metrics,
+            @NonNull final ByteBufAllocator allocator,
+            @Nullable final Tls tls) {
+        this(
+                listener,
+                router,
+                httpRoutes,
+                callbackExecutor,
+                routeExecutor,
+                metrics,
+                allocator,
+                tls,
+                GrpcWebContext.of(listener.grpcWeb()));
     }
 
     /**

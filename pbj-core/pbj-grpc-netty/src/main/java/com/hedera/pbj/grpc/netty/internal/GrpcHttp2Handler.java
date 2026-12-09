@@ -57,9 +57,10 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLPeerUnverifiedException;
 
 /**
- * Serves native gRPC and plain HTTP routes on one HTTP/2 connection. Each request stream is classified
+ * Serves native gRPC, gRPC-Web and plain HTTP routes on one HTTP/2 connection. Each request stream is classified
  * ({@link RequestClassifier}). A gRPC request goes to a {@link GrpcServerCall} backed by a {@link NettyServerStream},
- * which gets request data and cancellation, and writes its responses. A plain HTTP request is answered by its route
+ * which gets request data and cancellation, and writes its responses; a gRPC-Web request likewise goes to a
+ * {@link GrpcWebCall}, and a gRPC-Web CORS preflight is answered at once. A plain HTTP request is answered by its route
  * ({@link HttpRouteTable}) once its body has ended; the body is only counted, and one over the listener's
  * {@code maxMessageSizeBytes} is answered {@code 413}.
  *
@@ -86,6 +87,8 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
 
     private static final AsciiString HEAD = AsciiString.cached("HEAD");
 
+    private static final String ORIGIN = "origin";
+
     /** The payload of server keepalive pings. */
     static final long KEEPALIVE_PING_DATA = 0xDEADL;
 
@@ -98,6 +101,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
     private final long maxPendingOutboundBytes;
     private final long writeTimeoutNanos;
     private final Runnable onSaturated;
+    private final Runnable onWebSaturated;
     private final ConnectionSettings connectionSettings;
     private final KeepAliveEnforcer keepAliveEnforcer;
 
@@ -161,6 +165,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         this.writeTimeoutNanos = connectionSettings.writeTimeout().toNanos();
         final GrpcMetrics metrics = context.metrics();
         this.onSaturated = () -> metrics.executorSaturated(TRANSPORT);
+        this.onWebSaturated = () -> metrics.executorSaturated(GrpcWebCall.TRANSPORT);
         connection().addListener(new Http2ConnectionAdapter() {
             @Override
             public void onStreamClosed(final Http2Stream stream) {
@@ -210,9 +215,14 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         startConnectionManagement();
     }
 
-    /** The client's TLS certificate chain, if the connection is TLS and the client gave a verified chain. */
+    /**
+     * Get the client's TLS certificate chain.
+     *
+     * @param context a handler context of the connection
+     * @return the chain, if the connection is TLS and the client gave a verified chain
+     */
     @NonNull
-    private static Optional<Certificate[]> peerCertificates(@NonNull final ChannelHandlerContext context) {
+    static Optional<Certificate[]> peerCertificates(@NonNull final ChannelHandlerContext context) {
         final SslHandler ssl = context.pipeline().get(SslHandler.class);
         if (ssl == null) {
             return Optional.empty();
@@ -366,9 +376,76 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
             return;
         }
         switch (RequestClassifier.classify(
-                headers.method(), headers.path(), headers.get(NettyHeaders.CONTENT_TYPE), listener.router())) {
+                headers.method(),
+                headers.path(),
+                headers.get(NettyHeaders.CONTENT_TYPE),
+                listener.router(),
+                listener.grpcWeb() != null,
+                true)) {
             case GRPC -> startCall(stream, headers, endOfStream);
+            case GRPC_WEB -> startWebCall(stream, headers, endOfStream);
             case HTTP_ROUTE -> startRoute(stream, headers, endOfStream);
+        }
+    }
+
+    /** Answer a gRPC-Web CORS preflight, or start a gRPC-Web call on a new stream. */
+    private void startWebCall(
+            @NonNull final Http2Stream stream, @NonNull final Http2Headers headers, final boolean endOfStream) {
+        final GrpcWebContext web = requireNonNull(listener.grpcWeb());
+        final int streamId = stream.id();
+        final NettyHeaders requestHeaders = new NettyHeaders(headers);
+        if (!NettyHeaders.POST.contentEquals(headers.method())) {
+            final Http2Headers response = new DefaultHttp2Headers(false, 8);
+            final int status = GrpcWebFormat.preflight(web.cors(), requestHeaders.get(ORIGIN), response::add);
+            response.status(AsciiString.of(Integer.toString(status)));
+            writeHeaders(streamId, response, true);
+            return;
+        }
+        final GrpcWebFormat format = GrpcWebFormat.negotiate(web.cors(), requestHeaders);
+        final CharSequence path = headers.path();
+        final GrpcRouter.Route nativeRoute =
+                path == null ? null : listener.router().lookup(path);
+        if (nativeRoute == null) {
+            writeHeaders(
+                    streamId,
+                    format.http2TrailersOnly(GrpcStatus.UNIMPLEMENTED, "Method not found: " + path, 200),
+                    true);
+            return;
+        }
+        final GrpcRouter.Route route = web.webRoute(nativeRoute);
+        try {
+            final Executor executor = listener.executorFor(route);
+            final NettyServerStream serverStream = new NettyServerStream(
+                    this,
+                    stream,
+                    executor == GrpcServiceOptions.DIRECT_EXECUTOR
+                            ? executor
+                            : new SerialExecutor(executor, eventLoop, onWebSaturated),
+                    maxPendingOutboundBytes,
+                    writeTimeoutNanos,
+                    format);
+            final CharSequence authority = headers.authority();
+            final GrpcWebCall call = new GrpcWebCall(
+                    route,
+                    requestHeaders,
+                    format,
+                    web,
+                    authority == null ? null : authority.toString(),
+                    remoteAddress,
+                    peerCertificates.map(Certificate[]::clone),
+                    serverStream,
+                    deadlines,
+                    listener.metrics());
+            stream.setProperty(streamKey, serverStream);
+            serverStream.start(call);
+            if (endOfStream) {
+                serverStream.onData(input.reset(Unpooled.EMPTY_BUFFER), true);
+            }
+        } catch (final RuntimeException e) {
+            LOGGER.log(WARNING, "Failed to start gRPC-Web call " + path, e);
+            resetStream(streamId, Http2Error.INTERNAL_ERROR);
+        } finally {
+            input.clear();
         }
     }
 
@@ -401,7 +478,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                     deadlines,
                     listener.metrics());
             stream.setProperty(streamKey, serverStream);
-            serverStream.start(call);
+            serverStream.start(StreamCall.of(call));
             if (endOfStream) {
                 serverStream.onData(input.reset(Unpooled.EMPTY_BUFFER), true);
             }
@@ -710,8 +787,17 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
 
     /** Write a DATA frame, which takes ownership of the buffer. Event loop only. */
     void writeData(final int streamId, @NonNull final ByteBuf data, @NonNull final ChannelPromise promise) {
+        writeData(streamId, data, false, promise);
+    }
+
+    /** Write a DATA frame, which takes ownership of the buffer, possibly ending the stream. Event loop only. */
+    void writeData(
+            final int streamId,
+            @NonNull final ByteBuf data,
+            final boolean endOfStream,
+            @NonNull final ChannelPromise promise) {
         keepAliveEnforcer.resetCounters();
-        encoder().writeData(ctx, streamId, data, 0, false, promise);
+        encoder().writeData(ctx, streamId, data, 0, endOfStream, promise);
     }
 
     /** Reset a stream with CANCEL. Event loop only. */
