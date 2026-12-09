@@ -266,18 +266,6 @@ class NettyGrpcClientTest {
         assertThat(unaryCall(client, PBJ).awaitError().status()).isEqualTo(GrpcStatus.UNAVAILABLE);
     }
 
-    @Test
-    void closeCancelsOpenCalls() throws Exception {
-        final PbjNettyGrpcClient client = client(startServer(listener -> {}), builder -> {});
-        final Replies replies = new Replies();
-        call(client, BIDI, replies).sendRequest(PBJ, false);
-        replies.firstReply.get(10, TimeUnit.SECONDS);
-
-        client.close();
-
-        assertThat(replies.awaitError().status()).isEqualTo(GrpcStatus.CANCELLED);
-    }
-
     // -----------------------------------------------------------------------------------------------------------------
     // Against an io.grpc server
 

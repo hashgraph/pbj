@@ -6,6 +6,7 @@ module com.hedera.pbj.grpc.client.netty {
     requires transitive io.netty.transport;
     requires com.hedera.pbj.grpc.common;
     requires io.netty.codec.http2;
+    requires io.netty.codec.http;
     requires io.netty.codec;
     requires io.netty.common;
     requires io.netty.handler;

@@ -19,11 +19,17 @@ import io.netty.handler.codec.http2.Http2Headers;
 import io.netty.util.AsciiString;
 import io.netty.util.concurrent.EventExecutor;
 import java.io.IOException;
+import java.util.ArrayDeque;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.List;
 import java.util.Map;
 import java.util.Queue;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.Executor;
+import java.util.concurrent.Future;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -44,6 +50,13 @@ import java.util.function.Consumer;
  *
  * <p>Inbound credit is returned only once the application has handled a reply ({@link #messageConsumed}); credit from
  * other threads is added up and returned by one event loop task.
+ *
+ * <p>Transparent re-dispatch: until its request headers are written to the socket, the server has never seen the
+ * stream, so if it cannot be opened (the connection got {@code GOAWAY} or closed, or a stream waiting for the server's
+ * {@code MAX_CONCURRENT_STREAMS} was failed by {@code GOAWAY}), it moves to a new connection rather than failing the
+ * call. Until then it keeps what it has written (headers, messages, half-close) to write again there. Once the headers
+ * are written it never moves, so a call that may have reached the server is never sent twice. All connections of a
+ * client share one event loop, so the stream keeps its event loop, callback executor and deadline when it moves.
  */
 final class NettyClientStream implements ClientStreamTransport {
     private static final AsciiString USER_AGENT = AsciiString.cached("user-agent");
@@ -52,6 +65,9 @@ final class NettyClientStream implements ClientStreamTransport {
     private static final AsciiString HTTPS = AsciiString.cached("https");
     private static final AsciiString STATUS_OK = AsciiString.cached("200");
 
+    /** How many times a stream may move to a new connection before its call fails. */
+    static final int MAX_REDISPATCHES = 4;
+
     private final EventExecutor eventLoop;
     private final Executor callbackExecutor;
     private final AsciiString scheme;
@@ -59,6 +75,12 @@ final class NettyClientStream implements ClientStreamTransport {
     private final long maxPendingBytes;
     private final long writeTimeoutNanos;
     private final Consumer<NettyClientStream> onFinished;
+    private final Consumer<NettyClientStream> redispatcher;
+
+    /** How long the call may receive nothing before it fails, or 0 for no limit. */
+    private final long idleTimeoutNanos;
+
+    private final Runnable idleCheck = this::checkIdle;
 
     /** Writes not yet run, drained in order on the event loop once attached. */
     private final Queue<Write> writes = new ConcurrentLinkedQueue<>();
@@ -89,10 +111,28 @@ final class NettyClientStream implements ClientStreamTransport {
     /** The call; set before it starts. */
     private GrpcClientCall<?, ?> call;
 
+    /** The idle timeout check, while one is scheduled. */
+    @Nullable
+    private volatile Future<?> idleFuture;
+
     // Event loop only.
     private int streamId;
     private boolean headersReceived;
     private long resetCode = -1;
+
+    /** Whether the request headers were written to the socket, so the server may have seen the stream. */
+    private boolean committed;
+
+    /** Writes run on the current connection before the stream was committed, kept to write again if it moves. */
+    private final List<Write> replay = new ArrayList<>();
+
+    /** Writes to run again first, on the next connection, after the stream moved. */
+    private final Deque<Write> retry = new ArrayDeque<>();
+
+    private int redispatches;
+
+    /** When the stream was opened or last received anything, for the idle timeout. */
+    private long lastInboundNanos;
 
     /**
      * Create a stream for a call.
@@ -101,12 +141,15 @@ final class NettyClientStream implements ClientStreamTransport {
      * @param callbackExecutor the executor for the call's reply callbacks
      * @param settings the client settings
      * @param onFinished called once when the stream is finished with, to stop tracking it
+     * @param redispatcher called on the event loop to find a new connection for a stream that never reached the
+     *     server, which must then call {@link #connected}
      */
     NettyClientStream(
             @NonNull final EventExecutor eventLoop,
             @NonNull final Executor callbackExecutor,
             @NonNull final ClientSettings settings,
-            @NonNull final Consumer<NettyClientStream> onFinished) {
+            @NonNull final Consumer<NettyClientStream> onFinished,
+            @NonNull final Consumer<NettyClientStream> redispatcher) {
         this.eventLoop = requireNonNull(eventLoop);
         this.callbackExecutor = requireNonNull(callbackExecutor);
         this.settings = requireNonNull(settings);
@@ -114,6 +157,9 @@ final class NettyClientStream implements ClientStreamTransport {
         this.maxPendingBytes = settings.maxPendingOutboundBytesPerStream();
         this.writeTimeoutNanos = settings.writeTimeout().toNanos();
         this.onFinished = requireNonNull(onFinished);
+        this.redispatcher = requireNonNull(redispatcher);
+        this.idleTimeoutNanos =
+                settings.idleTimeout() == null ? 0 : settings.idleTimeout().toNanos();
     }
 
     /**
@@ -139,7 +185,12 @@ final class NettyClientStream implements ClientStreamTransport {
      */
     void connected(@Nullable final ClientHttp2Handler connection, @Nullable final Throwable failure) {
         runOnEventLoop(() -> {
-            if (connection != null) {
+            if (closed) {
+                // Cancelled or failed while connecting: nothing is sent.
+                releaseKept();
+                abortWrites();
+                finish();
+            } else if (connection != null) {
                 handler = connection;
                 drainWrites();
             } else {
@@ -150,6 +201,7 @@ final class NettyClientStream implements ClientStreamTransport {
 
     private void connectFailed(@Nullable final Throwable failure) {
         markClosed();
+        releaseKept();
         abortWrites();
         call.onTransportError(GrpcStatus.UNAVAILABLE, failure);
         finish();
@@ -283,8 +335,44 @@ final class NettyClientStream implements ClientStreamTransport {
     // -----------------------------------------------------------------------------------------------------------------
     // Inbound, from the connection on the event loop
 
+    /**
+     * The connection gave the stream an id, before writing its headers. Event loop only.
+     *
+     * @param id the stream id
+     */
+    void opened(final int id) {
+        streamId = id;
+        if (idleTimeoutNanos > 0) {
+            lastInboundNanos = System.nanoTime();
+            if (idleFuture == null) {
+                scheduleIdleCheck(idleTimeoutNanos);
+            }
+        }
+    }
+
+    /**
+     * The request headers were written to the socket, so the server may have seen the stream: from now on it stays on
+     * this connection. Event loop only.
+     *
+     * @param id the stream id the headers were written for
+     */
+    void headersWritten(final int id) {
+        if (id != streamId || committed) {
+            return;
+        }
+        committed = true;
+        // Nothing will be written again: release what was kept for that.
+        for (final Write write : replay) {
+            write.committed();
+        }
+        replay.clear();
+    }
+
     /** Response headers, or trailers if headers were already received. */
     void onHeaders(@NonNull final Http2Headers headers, final boolean endOfStream) {
+        if (idleTimeoutNanos > 0) {
+            lastInboundNanos = System.nanoTime();
+        }
         if (headersReceived) {
             call.onTrailers(new ResponseHeaders(headers));
             return;
@@ -305,6 +393,9 @@ final class NettyClientStream implements ClientStreamTransport {
 
     /** Response bytes from a DATA frame. */
     void onData(@NonNull final GrpcDeframer.Input data, final boolean endOfStream) {
+        if (idleTimeoutNanos > 0) {
+            lastInboundNanos = System.nanoTime();
+        }
         call.onData(data, endOfStream);
     }
 
@@ -315,10 +406,16 @@ final class NettyClientStream implements ClientStreamTransport {
 
     /**
      * The stream closed or will never open: normally, by a reset, or with the connection. Fails the call if it has not
-     * ended.
+     * ended, or moves it to a new connection if the server never saw it.
      */
     void onClosed() {
+        if (resetCode < 0 && canRedispatch()) {
+            // Closed with its connection, or by GOAWAY, before the headers were written.
+            redispatch();
+            return;
+        }
         markClosed();
+        releaseKept();
         finish();
         if (!call.isCompleted()) {
             if (resetCode >= 0) {
@@ -331,11 +428,78 @@ final class NettyClientStream implements ClientStreamTransport {
         }
     }
 
-    /** The stream could not be opened. */
+    /**
+     * The stream could not be opened, or its headers were never written, so the server never saw it: move it to a new
+     * connection, or fail the call if it has moved too often.
+     */
     void onStartFailed(@Nullable final Throwable cause) {
+        if (canRedispatch()) {
+            redispatch();
+            return;
+        }
         markClosed();
+        releaseKept();
         finish();
         call.onTransportError(GrpcStatus.UNAVAILABLE, cause);
+    }
+
+    /** Whether the stream may move to a new connection: the server never saw it and the call is still going. */
+    private boolean canRedispatch() {
+        return !closed && !committed && redispatches < MAX_REDISPATCHES && !call.isCompleted();
+    }
+
+    /**
+     * Move to a new connection: write everything written so far again there, before anything not yet written. The
+     * connection is found in a later event loop task, never inside the current connection's callbacks.
+     */
+    private void redispatch() {
+        redispatches++;
+        streamId = 0;
+        handler = null;
+        for (int i = replay.size() - 1; i >= 0; i--) {
+            retry.addFirst(replay.get(i));
+        }
+        replay.clear();
+        try {
+            eventLoop.execute(() -> {
+                if (closed) {
+                    // Cancelled meanwhile: no new connection is needed.
+                    releaseKept();
+                    finish();
+                } else {
+                    redispatcher.accept(this);
+                }
+            });
+        } catch (final RejectedExecutionException e) {
+            // The event loop has stopped: the client is closing.
+            connectFailed(e);
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
+    // Idle timeout
+
+    private void scheduleIdleCheck(final long delayNanos) {
+        try {
+            idleFuture = eventLoop.schedule(idleCheck, delayNanos, TimeUnit.NANOSECONDS);
+        } catch (final RejectedExecutionException e) {
+            // The event loop has stopped, which ends the call anyway.
+        }
+    }
+
+    /** Fail the call if nothing was received for the idle timeout. Event loop only. */
+    private void checkIdle() {
+        idleFuture = null;
+        if (closed) {
+            return;
+        }
+        final long remaining = lastInboundNanos + idleTimeoutNanos - System.nanoTime();
+        if (remaining > 0) {
+            scheduleIdleCheck(remaining);
+        } else {
+            fail(new TimeoutException(
+                    "No response received for " + TimeUnit.NANOSECONDS.toMillis(idleTimeoutNanos) + " ms"));
+        }
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -343,8 +507,24 @@ final class NettyClientStream implements ClientStreamTransport {
     /** Send nothing more, and release every waiting sender. */
     private void markClosed() {
         closed = true;
+        final Future<?> idle = idleFuture;
+        if (idle != null) {
+            idle.cancel(false);
+        }
         for (final Thread thread : waiters) {
             LockSupport.unpark(thread);
+        }
+    }
+
+    /** Release the writes kept for writing again. Event loop only. */
+    private void releaseKept() {
+        for (final Write write : replay) {
+            write.abort();
+        }
+        replay.clear();
+        Write write;
+        while ((write = retry.poll()) != null) {
+            write.abort();
         }
     }
 
@@ -385,7 +565,7 @@ final class NettyClientStream implements ClientStreamTransport {
      * with nothing queued and the connection ready.
      */
     private void write(@NonNull final Write write) {
-        if (eventLoop.inEventLoop() && handler != null && writes.isEmpty()) {
+        if (eventLoop.inEventLoop() && handler != null && writes.isEmpty() && retry.isEmpty()) {
             runWrite(write);
             return;
         }
@@ -412,30 +592,48 @@ final class NettyClientStream implements ClientStreamTransport {
         drainWrites();
     }
 
-    /** Run every queued write in order, once the connection is ready. Event loop only. */
+    /**
+     * Run every write to run again, then every queued write, in order, while the stream has a connection. Event loop
+     * only.
+     */
     private void drainWrites() {
         if (handler == null) {
             if (closed) {
                 // Connecting failed: drop what was queued after the failure.
                 abortWrites();
             }
-            // Otherwise not connected yet; connected() drains.
+            // Otherwise not connected yet, or moving to a new connection; connected() drains.
             return;
         }
-        Write write;
-        while ((write = writes.poll()) != null) {
+        while (handler != null) {
+            Write write = retry.poll();
+            if (write == null) {
+                write = writes.poll();
+            }
+            if (write == null) {
+                return;
+            }
             runWrite(write);
         }
     }
 
+    /** Run a write on the current connection. It may move the stream to a new connection. Event loop only. */
     private void runWrite(@NonNull final Write write) {
+        final ClientHttp2Handler connection = requireNonNull(handler);
+        if (!committed && write.keptUntilCommitted()) {
+            // Kept first, so it is written again if the stream moves while it runs.
+            replay.add(write);
+        }
         try {
             write.run();
         } catch (final RuntimeException e) {
+            // Not a connection failure: fail the call rather than move it.
+            replay.remove(write);
             write.abort();
+            redispatches = MAX_REDISPATCHES;
             onStartFailed(e);
         }
-        requireNonNull(handler).requestFlush();
+        connection.requestFlush();
     }
 
     /** Drop every queued write, releasing its buffer. */
@@ -466,8 +664,16 @@ final class NettyClientStream implements ClientStreamTransport {
 
     /** A write for the event loop, which releases what it holds if it is dropped. */
     private interface Write extends Runnable {
-        /** Drop the write without running it. */
+        /** Drop the write without running it, or without running it again. */
         default void abort() {}
+
+        /** Whether the write is kept to run again until the stream is committed. */
+        default boolean keptUntilCommitted() {
+            return true;
+        }
+
+        /** The stream was committed after this write ran, so it will not run again. */
+        default void committed() {}
     }
 
     /** Open the stream with the request headers. */
@@ -481,12 +687,15 @@ final class NettyClientStream implements ClientStreamTransport {
         @Override
         public void run() {
             if (!closed) {
-                streamId = requireNonNull(handler).createStream(NettyClientStream.this, headers);
+                requireNonNull(handler).createStream(NettyClientStream.this, headers);
             }
         }
     }
 
-    /** One framed request message, which owns its buffer until written or dropped. */
+    /**
+     * One framed request message, which owns its buffer until written or dropped. Before the stream is committed it
+     * writes a copy that shares the buffer and keeps the buffer, so it can be written again on another connection.
+     */
     private final class MessageWrite implements Write {
         private final ByteBuf buf;
         private final int size;
@@ -501,16 +710,28 @@ final class NettyClientStream implements ClientStreamTransport {
         @Override
         public void run() {
             if (!canSend()) {
+                replay.remove(this);
                 abort();
                 return;
             }
-            requireNonNull(handler).writeData(streamId, buf, endOfStream, () -> written(size));
+            if (committed) {
+                requireNonNull(handler).writeData(streamId, buf, endOfStream, () -> written(size));
+            } else {
+                // Kept in the replay list, which releases the buffer and counts it written once committed. Until
+                // then the bytes count against the pending limit, so senders wait while the stream is not open.
+                requireNonNull(handler).writeData(streamId, buf.retainedDuplicate(), endOfStream, () -> {});
+            }
         }
 
         @Override
         public void abort() {
             buf.release();
             written(size);
+        }
+
+        @Override
+        public void committed() {
+            abort();
         }
     }
 
@@ -527,12 +748,19 @@ final class NettyClientStream implements ClientStreamTransport {
     /** RST_STREAM CANCEL, if the stream was opened. */
     private final class ResetWrite implements Write {
         @Override
+        public boolean keptUntilCommitted() {
+            return false;
+        }
+
+        @Override
         public void run() {
             final ClientHttp2Handler connection = handler;
             if (streamId > 0 && connection != null) {
+                // Closing the stream releases what was kept.
                 connection.resetStream(NettyClientStream.this, streamId);
             } else {
                 // Never opened: nothing to reset.
+                releaseKept();
                 finish();
             }
         }

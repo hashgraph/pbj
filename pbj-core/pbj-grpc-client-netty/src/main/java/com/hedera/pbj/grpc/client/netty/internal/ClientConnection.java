@@ -46,10 +46,15 @@ import javax.net.ssl.SSLParameters;
 /**
  * The one HTTP/2 connection of a client, and its calls. Opened lazily by the first call, and opened again by the next
  * call after it fails, closes, or the server sends {@code GOAWAY}. Each call is a stream on it, opened on the event
- * loop by writing the request headers. Thread-safe.
+ * loop by writing the request headers. A call whose stream never reached the server, because its connection got
+ * {@code GOAWAY} or closed first, moves to the next connection. Thread-safe.
+ *
+ * <p>Every connection of the client uses the same event loop, picked from the group once, so a call keeps its event
+ * loop, callback executor and deadline when it moves to a new connection.
  *
  * <p>Connecting never blocks the caller or an event loop: the host name is resolved on a common pool thread, and the
- * TCP connect, TLS handshake and HTTP/2 setup run on the event loop. Calls created off the event loop wait for it.
+ * TCP connect, TLS handshake or h2c upgrade, and HTTP/2 setup run on the event loop. Calls created off the event loop
+ * wait for it.
  */
 public final class ClientConnection {
     private static final System.Logger LOGGER = System.getLogger(ClientConnection.class.getName());
@@ -57,8 +62,14 @@ public final class ClientConnection {
     private final ClientSettings settings;
     private final GrpcClientCallConfig callConfig;
     private final Executor callbackExecutor;
-    private final EventLoopGroup group;
+    private final EventLoop eventLoop;
     private final Class<? extends Channel> channelClass;
+
+    /** The executor for direct callbacks, shared by every call, or null if callbacks are offloaded. */
+    @Nullable
+    private final Executor streamCallbacks;
+
+    private final DeadlineScheduler deadlines;
 
     /** Streams of calls that have not finished, so {@link #close()} can cancel them. */
     private final Set<NettyClientStream> openStreams = ConcurrentHashMap.newKeySet();
@@ -81,7 +92,7 @@ public final class ClientConnection {
      * @param callConfig the settings of each call
      * @param callbackExecutor where reply callbacks run: {@link GrpcServiceOptions#DIRECT_EXECUTOR} for the event
      *     loop, otherwise an executor used one call's callbacks at a time
-     * @param group the event loop group for the connection
+     * @param group the event loop group; one of its event loops runs every connection of the client
      * @param channelClass the socket channel class matching the group
      */
     public ClientConnection(
@@ -93,8 +104,10 @@ public final class ClientConnection {
         this.settings = requireNonNull(settings);
         this.callConfig = requireNonNull(callConfig);
         this.callbackExecutor = requireNonNull(callbackExecutor);
-        this.group = requireNonNull(group);
+        this.eventLoop = requireNonNull(group).next();
         this.channelClass = requireNonNull(channelClass);
+        this.streamCallbacks = callbackExecutor == GrpcServiceOptions.DIRECT_EXECUTOR ? directOn(eventLoop) : null;
+        this.deadlines = deadlinesOn(eventLoop);
     }
 
     /**
@@ -123,19 +136,10 @@ public final class ClientConnection {
             @Nullable final Map<String, String> metadata,
             @Nullable final Duration deadline) {
         final Attempt attempt = acquire();
-        final EventLoop eventLoop = attempt.eventLoop;
         final NettyClientStream stream =
-                new NettyClientStream(eventLoop, callbackExecutorFor(eventLoop), settings, openStreams::remove);
+                new NettyClientStream(eventLoop, callbackExecutor(), settings, openStreams::remove, this::redispatch);
         final GrpcClientCall<RequestT, ReplyT> call = new GrpcClientCall<>(
-                fullMethodName,
-                requestCodec,
-                replyCodec,
-                pipeline,
-                metadata,
-                callConfig,
-                deadline,
-                deadlinesOn(eventLoop),
-                stream);
+                fullMethodName, requestCodec, replyCodec, pipeline, metadata, callConfig, deadline, deadlines, stream);
         stream.bind(call);
         openStreams.add(stream);
         try {
@@ -157,22 +161,40 @@ public final class ClientConnection {
     }
 
     /**
+     * Find a new connection for a stream that never reached the server, and attach the stream to it. Called on the
+     * event loop; never blocks. If the client is closed, the stream fails.
+     */
+    private void redispatch(@NonNull final NettyClientStream stream) {
+        final Attempt attempt;
+        try {
+            attempt = acquire();
+        } catch (final IllegalStateException e) {
+            stream.connected(null, new ClosedChannelException());
+            return;
+        }
+        attempt.ready.whenComplete(stream::connected);
+    }
+
+    /**
      * The executor for one call's reply callbacks. Direct callbacks always run on the event loop: one submitted from
      * another thread, such as the error after a cancel, is handed to the event loop, so the event loop never waits for
      * application code running elsewhere. Other executors are used one call's callbacks at a time.
      */
     @NonNull
-    private Executor callbackExecutorFor(@NonNull final EventLoop eventLoop) {
-        if (callbackExecutor == GrpcServiceOptions.DIRECT_EXECUTOR) {
-            return task -> {
-                if (eventLoop.inEventLoop()) {
-                    task.run();
-                } else {
-                    eventLoop.execute(task);
-                }
-            };
-        }
-        return new SerialExecutor(callbackExecutor, eventLoop);
+    private Executor callbackExecutor() {
+        return streamCallbacks != null ? streamCallbacks : new SerialExecutor(callbackExecutor, eventLoop);
+    }
+
+    /** Runs tasks on the event loop, at once when already on it. */
+    @NonNull
+    private static Executor directOn(@NonNull final EventLoop eventLoop) {
+        return task -> {
+            if (eventLoop.inEventLoop()) {
+                task.run();
+            } else {
+                eventLoop.execute(task);
+            }
+        };
     }
 
     /** Deadlines run on the call's event loop. */
@@ -236,14 +258,13 @@ public final class ClientConnection {
         }
     }
 
-    /** Start a new connection on the next event loop of the group. */
+    /** Start a new connection. */
     @NonNull
     private Attempt connect() {
-        final EventLoop eventLoop = group.next();
-        final Attempt attempt = new Attempt(eventLoop);
+        final Attempt attempt = new Attempt();
         final long connectTimeoutMillis = Math.max(1, settings.connectTimeout().toMillis());
         try {
-            // One deadline for name resolution, TCP, TLS and HTTP/2 together.
+            // One deadline for name resolution, TCP, TLS or h2c upgrade, and HTTP/2 together.
             final ScheduledFuture<?> timeout = eventLoop.schedule(
                     () -> attempt.ready.completeExceptionally(
                             new ConnectTimeoutException("Connecting timed out after " + settings.connectTimeout())),
@@ -281,9 +302,10 @@ public final class ClientConnection {
             // Timed out or closed while resolving.
             return;
         }
-        final ClientHttp2Handler handler = ClientHttp2Handler.create(settings);
+        // Ready once the server's SETTINGS arrive, so calls never exceed its stream limit before it is known.
+        final ClientHttp2Handler handler = ClientHttp2Handler.create(settings, attempt::complete);
         final Bootstrap bootstrap = new Bootstrap()
-                .group(attempt.eventLoop)
+                .group(eventLoop)
                 .channel(channelClass)
                 .option(ChannelOption.CONNECT_TIMEOUT_MILLIS, (int) Math.min(Integer.MAX_VALUE, connectTimeoutMillis))
                 .option(ChannelOption.TCP_NODELAY, true)
@@ -295,8 +317,11 @@ public final class ClientConnection {
                             // HTTP/2 is added once the handshake has agreed on it, so the preface is never sent
                             // before TLS is up.
                             channel.pipeline().addLast(newSslHandler(channel), new HandshakeGuard());
-                        } else {
+                        } else if (settings.priorKnowledge()) {
                             channel.pipeline().addLast(handler);
+                        } else {
+                            // Fails the attempt if the server does not switch to HTTP/2.
+                            H2cUpgrader.install(channel.pipeline(), handler, settings.authority(), attempt.ready);
                         }
                     }
                 });
@@ -326,7 +351,7 @@ public final class ClientConnection {
                 return;
             }
             if (settings.sslContext() == null) {
-                attempt.complete(handler);
+                // HTTP/2 starts at once, or after the h2c upgrade.
                 return;
             }
             final SslHandler ssl = channel.pipeline().get(SslHandler.class);
@@ -338,7 +363,6 @@ public final class ClientConnection {
                             new IOException("The server did not agree to HTTP/2 with TLS ALPN"));
                 } else if (!attempt.ready.isDone()) {
                     channel.pipeline().replace(HandshakeGuard.class, null, handler);
-                    attempt.complete(handler);
                 }
             });
         });
@@ -374,12 +398,7 @@ public final class ClientConnection {
 
     /** One attempt to open the connection, and the connection once open. */
     private static final class Attempt {
-        private final EventLoop eventLoop;
         private final CompletableFuture<ClientHttp2Handler> ready = new CompletableFuture<>();
-
-        private Attempt(@NonNull final EventLoop eventLoop) {
-            this.eventLoop = eventLoop;
-        }
 
         /**
          * Wait until the connection is open or has failed, which the connect timeout bounds. Must not be called on an

@@ -39,10 +39,14 @@ import javax.net.ssl.SSLException;
  * loop, where it never blocks; if connecting fails, the call's reply pipeline gets
  * {@code onError(GrpcException(UNAVAILABLE))}.
  *
+ * <p>A call whose request never reached the server, because the connection received {@code GOAWAY} or closed before
+ * the call's request headers were written, moves to a new connection instead of failing. A call that may have reached
+ * the server is never sent again: if its connection is lost it fails with {@code UNAVAILABLE}.
+ *
  * <p>Replies are delivered on the client's own pool of platform threads by default, one call's callbacks at a time
- * and in order. With {@link Builder#callbackExecutor} set to {@link GrpcServiceOptions#DIRECT_EXECUTOR}, every reply
- * callback, including the error after {@link GrpcCall#cancel()} from another thread, runs on the event loop and must
- * never block.
+ * and in order. With {@link Builder#callbackExecutor} set to {@link #DIRECT_CALLBACKS}, every reply callback,
+ * including the error after {@link GrpcCall#cancel()} from another thread, runs on the event loop and must never
+ * block.
  *
  * <p>{@link #close()} cancels every open call, so each reply pipeline gets {@code onError(GrpcException(CANCELLED))},
  * then closes the connection. Event loops given with {@link Builder#eventLoopGroup} are not shut down.
@@ -51,6 +55,12 @@ public final class PbjNettyGrpcClient implements GrpcClient {
     static {
         GrpcCompressionRegistry.initialize();
     }
+
+    /**
+     * Pass to {@link Builder#callbackExecutor} to run reply callbacks directly on the event loop, where they must never
+     * block. The same executor as {@link GrpcServiceOptions#DIRECT_EXECUTOR}.
+     */
+    public static final Executor DIRECT_CALLBACKS = GrpcServiceOptions.DIRECT_EXECUTOR;
 
     /** The most threads of the client's own callback pool. */
     private static final int OFFLOAD_POOL_MAX_THREADS = 4096;
@@ -83,10 +93,14 @@ public final class PbjNettyGrpcClient implements GrpcClient {
                 hostOf(authority),
                 sslContext,
                 builder.tls.verifiesHostname(builder.hostnameVerification),
+                builder.priorKnowledge || builder.tls.isEnabled(),
                 builder.connectTimeout,
                 builder.initialWindowSize,
                 builder.maxFrameSize,
                 builder.maxHeaderListSize,
+                builder.keepAliveInterval,
+                builder.keepAliveTimeout,
+                builder.idleTimeout,
                 builder.writeTimeout,
                 builder.maxPendingOutboundBytesPerStream,
                 builder.allocator);
@@ -306,7 +320,9 @@ public final class PbjNettyGrpcClient implements GrpcClient {
 
         /**
          * Set whether a plaintext connection starts HTTP/2 at once (prior knowledge), or upgrades from HTTP/1.1 with
-         * {@code Upgrade: h2c}. Default true. TLS connections always use ALPN.
+         * {@code Upgrade: h2c}: the client then sends {@code OPTIONS *} with the upgrade headers when it connects, and
+         * the connection fails if the server does not switch to HTTP/2. Default true. TLS connections always use
+         * ALPN.
          *
          * @param priorKnowledge true for prior knowledge, false to upgrade
          * @return this builder
@@ -380,8 +396,9 @@ public final class PbjNettyGrpcClient implements GrpcClient {
         }
 
         /**
-         * Set how long a call may receive nothing before it fails. Default null, off, so quiet long-lived streams
-         * stay open; liveness is checked with {@link #keepAlive} instead.
+         * Set how long a call may receive nothing from the server before it fails with {@code UNAVAILABLE} and its
+         * stream is reset. Default null, off, so quiet long-lived streams stay open; liveness is checked with
+         * {@link #keepAlive} instead.
          *
          * @param timeout the idle timeout, or null for none
          * @return this builder
@@ -438,8 +455,9 @@ public final class PbjNettyGrpcClient implements GrpcClient {
         }
 
         /**
-         * Ping the server when the connection has been quiet for {@code interval}, and fail the connection and its
-         * calls with {@code UNAVAILABLE} if nothing is received within {@code timeout}. Default off.
+         * Ping the server when the connection has been quiet for {@code interval} while calls are open, and fail the
+         * connection and its calls with {@code UNAVAILABLE} if nothing is received within {@code timeout}. Default
+         * off. The server must allow pings this often, or it may close the connection.
          *
          * @param interval how long the connection may be quiet before a ping
          * @param timeout how long to wait for an answer
@@ -499,8 +517,8 @@ public final class PbjNettyGrpcClient implements GrpcClient {
 
         /**
          * Set where reply callbacks run. Default null: the client's own pool of platform threads (at most 4096,
-         * tasks queue past that), one call's callbacks at a time. {@link GrpcServiceOptions#DIRECT_EXECUTOR} runs them
-         * on the event loop, where they must never block. Any other executor is used one call's callbacks at a time.
+         * tasks queue past that), one call's callbacks at a time. {@link #DIRECT_CALLBACKS} runs them on the event loop,
+         * where they must never block. Any other executor is used one call's callbacks at a time.
          *
          * @param executor the executor, or null for the client's own pool
          * @return this builder
@@ -563,12 +581,6 @@ public final class PbjNettyGrpcClient implements GrpcClient {
         public PbjNettyGrpcClient build() {
             if (host == null) {
                 throw new IllegalStateException("target(host, port) is required");
-            }
-            if (!priorKnowledge && !tls.isEnabled()) {
-                throw new UnsupportedOperationException("HTTP/1.1 upgrade to h2c is not supported yet");
-            }
-            if (keepAliveInterval != null || idleTimeout != null) {
-                throw new UnsupportedOperationException("keepAlive and idleTimeout are not supported yet");
             }
             return new PbjNettyGrpcClient(this);
         }

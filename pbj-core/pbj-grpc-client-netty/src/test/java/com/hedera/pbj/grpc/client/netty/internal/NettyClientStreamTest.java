@@ -60,7 +60,7 @@ class NettyClientStreamTest {
                 return buf;
             }
         };
-        stream.set(new NettyClientStream(eventLoop, Runnable::run, settings(allocator), s -> {}));
+        stream.set(new NettyClientStream(eventLoop, Runnable::run, settings(allocator), s -> {}, s -> {}));
         final ErrorPipeline replies = new ErrorPipeline();
         final GrpcClientCall<String, String> call = new GrpcClientCall<>(
                 "test.Service/method",
@@ -93,10 +93,14 @@ class NettyClientStreamTest {
                 "localhost",
                 null,
                 false,
+                true,
                 Duration.ofSeconds(1),
                 1 << 20,
                 16_384,
                 8192,
+                null,
+                null,
+                null,
                 Duration.ofSeconds(1),
                 1 << 20,
                 allocator);
