@@ -91,6 +91,15 @@ class GrpcDeframerTest {
     }
 
     @Test
+    void rejectsMessagesLargerThanTheMaximumWithTheConfiguredStatus() {
+        final byte[] frame = GrpcFramer.frame(GrpcFramer.UNCOMPRESSED_FLAG, text("12345"));
+        final GrpcDeframer deframer =
+                new GrpcDeframer(4, GrpcStatus.RESOURCE_EXHAUSTED, (flag, payload) -> messages.add(payload));
+        final GrpcException e = assertThrows(GrpcException.class, () -> deframer.add(frame, 0, frame.length));
+        assertEquals(GrpcStatus.RESOURCE_EXHAUSTED, e.status());
+    }
+
+    @Test
     void rejectsUnknownCompressionFlags() {
         final byte[] frame = GrpcFramer.frame(2, text("x"));
         final GrpcException e =

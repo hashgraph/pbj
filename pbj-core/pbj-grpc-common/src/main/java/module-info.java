@@ -7,5 +7,6 @@ module com.hedera.pbj.grpc.common {
 
     exports com.hedera.pbj.grpc.common;
     exports com.hedera.pbj.grpc.common.compression;
+    exports com.hedera.pbj.grpc.common.metrics;
     exports com.hedera.pbj.grpc.common.server;
 }
