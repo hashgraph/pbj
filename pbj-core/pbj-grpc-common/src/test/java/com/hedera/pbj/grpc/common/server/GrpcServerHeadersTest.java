@@ -71,6 +71,16 @@ class GrpcServerHeadersTest {
     }
 
     @Test
+    void responseEncodingDropsAcceptEncodingParameters() {
+        assertThat(GrpcServerHeaders.responseEncoding(
+                        headers(Map.of("grpc-accept-encoding", "identity;q=0.5")), "gzip"))
+                .isEqualTo("identity");
+        assertThat(GrpcServerHeaders.responseEncoding(
+                        headers(Map.of("grpc-accept-encoding", "gzip;q=0.1, identity;q=.9")), "zstd"))
+                .isEqualTo("gzip");
+    }
+
+    @Test
     void metadataDropsGrpcHeaders() {
         final Map<String, String> in = new LinkedHashMap<>();
         in.put("x-user-agent", "a");

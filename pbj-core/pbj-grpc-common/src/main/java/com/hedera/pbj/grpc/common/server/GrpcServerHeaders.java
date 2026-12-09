@@ -66,11 +66,15 @@ public final class GrpcServerHeaders {
      *
      * @param headers the request headers
      * @param preferred the encoding preferred by the server configuration
-     * @return the name of the encoding to use
+     * @return the name of the encoding to use, without any parameters such as {@code ;q=0.5}
      */
     @NonNull
     public static String responseEncoding(@NonNull final GrpcRequestHeaders headers, @NonNull final String preferred) {
-        return GrpcCompression.determineCompressorName(headers.getAll(GrpcHeaderNames.GRPC_ACCEPT_ENCODING), preferred);
+        final String encoding = GrpcCompression.determineCompressorName(
+                headers.getAll(GrpcHeaderNames.GRPC_ACCEPT_ENCODING), preferred);
+        // The chosen entry is returned as the client sent it, which may include parameters.
+        final int parameters = encoding.indexOf(';');
+        return parameters < 0 ? encoding : encoding.substring(0, parameters).trim();
     }
 
     /**
