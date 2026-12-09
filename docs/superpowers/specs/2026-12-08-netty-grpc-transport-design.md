@@ -218,6 +218,9 @@ behaviour (decision: best result, one behaviour everywhere):
 - **`open()` throwing a non-gRPC exception:** clients now see `UNKNOWN` in well-formed trailers (was a malformed
   second HEADERS frame that grpc-java reported as `INTERNAL`).
 - **Request message over the size limit:** `RESOURCE_EXHAUSTED` (gRPC convention; was `INVALID_ARGUMENT`).
+- **Client reply errors are always `GrpcException`:** transport failure → `UNAVAILABLE` (cause attached), reply parse
+  failure → `INTERNAL`, malformed `grpc-status` → `UNKNOWN`; a missing `grpc-message` gives a null message (was `""`).
+  Server end-of-stream now also calls `clientEndStreamReceived()` on the client's reply pipeline. (Matches §8.)
 Helidon tests that assert the old behaviour are updated. Release notes call out the change for apps that relied on
 `onComplete()` after a reset. Helidon's client still connects once and does not reconnect (transport-specific, §8).
 
