@@ -23,5 +23,22 @@ testModuleInfo {
     exportsTo("com.google.protobuf") // for test protobufs
 }
 
-// Fail loudly on any ByteBuf leak in tests.
-tasks.test { jvmArgs("-Dio.netty.leakDetection.level=PARANOID") }
+// Report every ByteBuf leak in tests, and fail on any.
+tasks.test {
+    jvmArgs("-Dio.netty.leakDetection.level=PARANOID")
+    // Netty only logs leaks, so fail the task when any test's captured output has a leak report.
+    val testResults = reports.junitXml.outputLocation
+    doLast {
+        val leaky =
+            testResults
+                .get()
+                .asFile
+                .walk()
+                .filter { it.isFile && it.extension == "xml" && it.readText().contains("LEAK:") }
+                .map { it.name }
+                .toList()
+        if (leaky.isNotEmpty()) {
+            throw GradleException("Netty reported ByteBuf leaks (LEAK:) in $leaky")
+        }
+    }
+}

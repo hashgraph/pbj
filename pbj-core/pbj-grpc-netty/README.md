@@ -47,9 +47,10 @@ PbjListener tls = PbjListener.builder("tls")
 ```
 
 Add `com.hedera.pbj:pbj-grpc-netty` to the build and `requires com.hedera.pbj.grpc.netty;` to `module-info.java`.
-The module requires only these Netty modules: `io.netty.common`, `io.netty.buffer`, `io.netty.transport`,
-`io.netty.resolver`, `io.netty.codec`, `io.netty.codec.compression`, `io.netty.codec.http`, `io.netty.handler` and
-`io.netty.codec.http2`.
+The module uses only these Netty modules. Its `module-info` requires `io.netty.common`, `io.netty.buffer`,
+`io.netty.transport`, `io.netty.codec`, `io.netty.codec.http`, `io.netty.handler` and `io.netty.codec.http2`;
+`io.netty.resolver` and `io.netty.codec.compression` come in transitively. The native transports'
+`io.netty.transport.classes.*` modules are optional (`requires static`).
 
 ## Key concepts
 

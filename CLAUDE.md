@@ -41,6 +41,7 @@ cd pbj-core
 cd pbj-integration-tests
 ./gradlew build                 # Generates code + runs 100k+ tests
 ./gradlew jmh                  # JMH benchmarks
+./gradlew jmhGrpc -PjmhArgs="PbjGrpcBench -wi 1 -i 2 -f 1"   # gRPC transport benchmarks
 ```
 
 ## Code Style

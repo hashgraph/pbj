@@ -185,7 +185,8 @@ or operator port if it fails to start, so use one `PbjNettyServer` per port, sha
 | `sslContext(GrpcSslContexts.configure(SslContextBuilder.forServer(crt, key)).protocols("TLSv1.2", "TLSv1.3").ciphers(SUPPORTED_CIPHERS, ...))` | `tls(PbjTlsConfig.fromPem(crtPath, keyPath).protocols("TLSv1.2", "TLSv1.3").ciphers(...).build())`. The key must be unencrypted PKCS#8 PEM; otherwise use `PbjTlsConfig.fromKeyManager(keyManagerFactory)`. `build()` throws `IllegalArgumentException` for missing or invalid files, where CN caught `FileNotFoundException` and `SSLException` |
 | `tlsCrt.path` / `tlsKey.path` (`hedera.crt` / `hedera.key`) | the `fromPem` paths |
 | `addService(ServerServiceDefinition)` for each `RpcServiceDefinition` | `PbjListener.Builder.service(ServiceInterface, GrpcServiceOptions)`. CN's hand-written definitions with raw-bytes marshallers are wrapped as `ServiceInterface`s |
-| message size limits in the marshallers (`MAX_TRANSACTION_SIZE` `133120`; jumbo size for `callEthereum`) | `new GrpcServiceOptions(encoding, acceptEncodings, 133_120, Map.of("callEthereum", jumboMaxTxnSize), null)`: `methodMaxMessageSizeBytes` overrides the limit per method. Larger requests fail with `RESOURCE_EXHAUSTED` |
+| HAPI message size limits in the marshallers: `MAX_TRANSACTION_SIZE` (`133120`) for every method; `jumboTransactions.maxTxnSize` (`133120`) for the methods in `jumboTransactions.grpcMethodNames` (`callEthereum`), only when `jumboTransactions.isEnabled` (`true`) | `new GrpcServiceOptions(encoding, acceptEncodings, 133_120, jumboOverrides, null)` for the HAPI services, where `jumboOverrides` maps each jumbo method name to `jumboMaxTxnSize` when jumbo is enabled, and is `Map.of()` otherwise. `methodMaxMessageSizeBytes` is keyed by the method name without the service. Larger requests fail with `RESOURCE_EXHAUSTED`. Per-method checks inside the workflows, such as the query limit `hedera.transaction.maxBytes` (`6144`), stay in the service code |
+| CLPR `proto.ClprEndpointService/sync`, registered by hand in `addClprStreamingSync` with its own wire limit `ClprEndpointServiceDefinition.MAX_SYNC_BYTES` (4 MiB) | the CLPR service's own options: `new GrpcServiceOptions(encoding, acceptEncodings, 133_120, Map.of("sync", MAX_SYNC_BYTES), null)`. Without the override, sync frames over 133120 bytes fail with `RESOURCE_EXHAUSTED` |
 | `intercept(usageTracker)` (`x-user-agent` usage tracking) | no interceptors: read `RequestOptions.metadata().get("x-user-agent")` in the service's `open(...)`, where the method is known; or count calls with a `GrpcMetrics` passed to `PbjNettyServer.Builder.metrics` |
 | `GrpcException` replaces `StatusRuntimeException` in workflows | throw `GrpcException(GrpcStatus.X, message)` or pass it to the reply pipeline's `onError` |
 | `server.start()` with `startRetries` (`90`) every `startRetryIntervalMs` (`1000`) | `start()` throws `UncheckedIOException` if a port cannot be bound; retry with a new `PbjNettyServer` |
@@ -212,11 +213,21 @@ Http2Settings http2 = Http2Settings.builder()
         .initialWindowSize(10_240)
         .maxConcurrentStreams(10)
         .build();
-GrpcServiceOptions options = new GrpcServiceOptions(
+// HAPI services: 133120 bytes, raised for the jumbo methods when jumbo transactions are enabled.
+Map<String, Integer> jumboOverrides = new HashMap<>();
+if (jumboConfig.isEnabled()) {
+    for (String method : jumboConfig.grpcMethodNames()) {   // default "callEthereum"
+        jumboOverrides.put(method, jumboConfig.maxTxnSize());
+    }
+}
+GrpcServiceOptions hapiOptions = new GrpcServiceOptions(
+        GrpcCompression.IDENTITY, GrpcCompression.getDecompressorNames(), 133_120, jumboOverrides, null);
+// CLPR: sync frames up to MAX_SYNC_BYTES (4 MiB), as CN's hand-registered sync marshaller allows.
+GrpcServiceOptions clprOptions = new GrpcServiceOptions(
         GrpcCompression.IDENTITY,
         GrpcCompression.getDecompressorNames(),
         133_120,
-        Map.of("callEthereum", jumboMaxTxnSize),
+        Map.of("sync", ClprEndpointServiceDefinition.MAX_SYNC_BYTES),
         null);
 
 PbjListener.Builder tls = PbjListener.builder("tls")
@@ -230,9 +241,10 @@ PbjListener.Builder tls = PbjListener.builder("tls")
                 .build())
         .http2(http2)
         .connection(connection);
-for (ServiceInterface service : services) {
-    tls.service(service, options);
+for (ServiceInterface service : hapiServices) {
+    tls.service(service, hapiOptions);
 }
+tls.service(clprService, clprOptions);
 PbjNettyServer tlsServer = PbjNettyServer.builder()
         .eventLoops(loops)
         .callbackMode(CallbackMode.DIRECT)
@@ -254,7 +266,7 @@ method, wrapped by `ClprStreamingSyncCall` (`write`, `read`, `halfClose`, `cance
 | `usePlaintext()` | `tls(PbjClientTls.disabled())` (the default), HTTP/2 prior knowledge |
 | `sslContext(... InsecureTrustManagerFactory ... endpointIdentificationAlgorithm(null))` | `tls(PbjClientTls.insecureTrustAll())`: any certificate, no host name check |
 | `MethodDescriptor` with `byte[]` marshallers, then `ClprStreamingSyncPayload.PROTOBUF` by hand | `createCall(SYNC_FULL_METHOD_NAME, ClprStreamingSyncPayload.PROTOBUF, ClprStreamingSyncPayload.PROTOBUF, replies, Map.of(), deadline)` |
-| `CallOptions.DEFAULT.withDeadline(deadline)` | the `Duration deadline` argument of `createCall`; sent as `grpc-timeout`, and the call fails with `DEADLINE_EXCEEDED` when it passes |
+| `CallOptions.DEFAULT.withDeadline(deadline)`, an absolute `io.grpc.Deadline` built by the caller | the relative `Duration deadline` argument of `createCall`. Convert with `Duration.ofNanos(deadline.timeRemaining(TimeUnit.NANOSECONDS))` at the moment the call is created, or build a `Duration` directly. Sent as `grpc-timeout`; the call fails with `DEADLINE_EXCEEDED` when it passes |
 | `BlockingClientCall.write(bytes)` | `call.sendRequest(payload, false)`; waits while more than `maxPendingOutboundBytesPerStream` bytes are unsent, up to `writeTimeout`. Never throws on a dead connection: the failure arrives as `onError(GrpcException(UNAVAILABLE))` |
 | `BlockingClientCall.read()` | take from a queue filled by the reply `Pipeline` (`onNext`, `onError`, `onComplete`), as below |
 | `halfClose()` | `call.completeRequests()` |
@@ -298,7 +310,8 @@ GrpcCall<ClprStreamingSyncPayload, ClprStreamingSyncPayload> call = client.creat
         ClprStreamingSyncPayload.PROTOBUF,
         replyPipeline,
         Map.of(),
-        Duration.ofSeconds(30));
+        syncTimeout);                  // a Duration; from an io.grpc.Deadline:
+                                       // Duration.ofNanos(deadline.timeRemaining(TimeUnit.NANOSECONDS))
 call.sendRequest(request, false);      // write
 Object next = replies.take();          // read: a payload, a GrpcException, or end
 call.completeRequests();               // halfClose

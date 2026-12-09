@@ -100,8 +100,9 @@ pbj-grpc-client-helidon (client)
 pbj-grpc-netty (server)
 ├── pbj-runtime
 ├── pbj-grpc-common
-└── io.netty.codec.http2, io.netty.codec.http, io.netty.handler (+ common, buffer, transport, resolver, codec,
-    codec.compression); optional: io.netty.transport.classes.{epoll,io_uring,kqueue}
+├── requires io.netty.codec.http2, codec.http, codec, handler, common, buffer, transport
+├── transitively io.netty.resolver, io.netty.codec.compression
+└── optional (requires static): io.netty.transport.classes.{epoll,io_uring,kqueue}
 
 pbj-grpc-client-netty (client)
 ├── pbj-runtime
@@ -331,7 +332,7 @@ Method counters use a `transport` tag with `grpc` or `grpc-web` so failures and 
 
 Native gRPC deadline scheduling uses the remaining timeout duration, rather than treating an absolute `System.nanoTime()` value as a delay. This is a behavior change: a client-specified `grpc-timeout` now terminates long-lived native streams when it expires. Completion and terminal error writes are serialized with in-flight response messages. Consumers must verify their consensus-node and block-node client timeout settings during integration; the PBJ repository tests do not constitute an end-to-end consensus-node validation.
 
-The dependency platform selects Helidon 4.5.6. This patch line contains HTTP/2 hardening, including limits on header-table growth and connection-window accounting; see the [Helidon release notes](https://github.com/helidon-io/helidon/releases/tag/4.5.6) and [Oracle October 2026 advisory](https://www.oracle.com/security-alerts/cpuoct2026.html). Applications that manage Helidon versions independently must select a compatible patched version as well. PBJ's call limits complement the server's connection, concurrent-request, HTTP/2 stream, and idle-timeout limits; configure those for the deployment rather than relying on browser-provided timeout headers.
+The dependency platform selects Helidon 4.5.7. The 4.5.6 and later patch releases contain HTTP/2 hardening, including limits on header-table growth and connection-window accounting; see the [Helidon release notes](https://github.com/helidon-io/helidon/releases/tag/4.5.6) and [Oracle October 2026 advisory](https://www.oracle.com/security-alerts/cpuoct2026.html). Applications that manage Helidon versions independently must select a compatible patched version as well. PBJ's call limits complement the server's connection, concurrent-request, HTTP/2 stream, and idle-timeout limits; configure those for the deployment rather than relying on browser-provided timeout headers.
 
 ### Client (`pbj-grpc-client-helidon`)
 
@@ -469,7 +470,7 @@ Each generated message produces four distinct classes (model, schema, proto code
 
 ### No `io.grpc` Dependency
 
-PBJ implements the gRPC wire protocol itself, on Helidon's or Netty's HTTP/2 stack. This eliminates `io.grpc`'s large transitive dependency tree, gives PBJ full control over byte handling and framing, and enables features like custom compression and fail-fast security behavior that are difficult to achieve through `io.grpc`'s abstractions. The Netty transport uses Netty 4.2 directly, also without `grpc-netty`: Netty 4.2 ships real JPMS modules and needs only nine of them (`io.netty.common`, `buffer`, `transport`, `resolver`, `codec`, `codec.compression`, `codec.http`, `handler`, `codec.http2`). `io.grpc` is used only in tests, to check wire compatibility with standard gRPC clients and servers.
+PBJ implements the gRPC wire protocol itself, on Helidon's or Netty's HTTP/2 stack. This eliminates `io.grpc`'s large transitive dependency tree, gives PBJ full control over byte handling and framing, and enables features like custom compression and fail-fast security behavior that are difficult to achieve through `io.grpc`'s abstractions. The Netty transport uses Netty 4.2 directly, also without `grpc-netty`: Netty 4.2 ships real JPMS modules and PBJ uses only nine of them: its modules require seven (`io.netty.common`, `buffer`, `transport`, `codec`, `codec.http`, `handler`, `codec.http2`), which bring in `resolver` and `codec.compression`. `io.grpc` is used only in tests, to check wire compatibility with standard gRPC clients and servers.
 
 ### Two Write Paths
 
@@ -491,8 +492,8 @@ Model objects defer expensive computations (`hashCode()`, `protobufEncodedSize()
 | Module system | JPMS                      | —       |
 | Build         | Gradle (Kotlin DSL)       | 9.1.0   |
 | Proto parsing | ANTLR                     | 4.13.2  |
-| HTTP/2 server | Helidon WebServer         | 4.5.6   |
-| HTTP/2 client | Helidon WebClient         | 4.5.6   |
+| HTTP/2 server | Helidon WebServer         | 4.5.7   |
+| HTTP/2 client | Helidon WebClient         | 4.5.7   |
 | HTTP/2 (alt.) | Netty (server and client) | 4.2     |
 | Compression   | zstd-jni                  | —       |
 | Testing       | JUnit 5, Mockito, AssertJ | —       |

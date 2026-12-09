@@ -17,8 +17,38 @@ import com.hedera.pbj.runtime.io.buffer.Bytes;
  * a static entity, meaning that it affects any and all PbjGrpcCall objects in the same JVM. This is by design
  * for performance reasons. However, users of this Simulator should be aware of this and not try to use it
  * from multiple threads with different latency parameters at once.
+ * <p>
+ * Only the Helidon client has this hook, so the simulation slows down Helidon trials only. The gRPC benchmarks
+ * therefore run without it by default, so the Helidon and Netty transports are measured alike. Set the system
+ * property {@value #SPEED_PROPERTY} to a speed in Mbps (for example {@code -Dpbj.bench.networkMbps=1000}) to turn it
+ * on for Helidon-only runs, such as comparing compression algorithms; Netty trials then refuse to run.
  */
 public class NetworkLatencySimulator {
+    /** The system property with the simulated network speed in Mbps; unset or 0 for no simulation. */
+    public static final String SPEED_PROPERTY = "pbj.bench.networkMbps";
+
+    private static volatile boolean enabled;
+
+    /**
+     * Install the simulator if {@value #SPEED_PROPERTY} is set to a positive speed.
+     *
+     * @param printSizes if true, print a few sent/received sizes for debugging/additional information
+     */
+    public static void simulateIfConfigured(final boolean printSizes) {
+        final long speed = Long.getLong(SPEED_PROPERTY, 0);
+        if (speed > 0) {
+            simulate(speed, printSizes);
+        }
+    }
+
+    /**
+     * Check whether the simulator is installed.
+     *
+     * @return true if network latency is simulated (for the Helidon client only)
+     */
+    public static boolean isEnabled() {
+        return enabled;
+    }
     // ms 1e-3, us 1e-6, ns 1e-9:
     private static final long NANOS_IN_MILLI = 1_000_000L;
 
@@ -30,6 +60,7 @@ public class NetworkLatencySimulator {
     public static void simulate(final long networkSpeedMbitPerSecond, final boolean printSizes) {
         // mbit->mbyte = /8:
         final long nanosPerByte = 1_000_000_000L * 8 / (networkSpeedMbitPerSecond * 1_000_000L);
+        enabled = true;
         PbjGrpcCall.setNetworkBytesInspector(new PbjGrpcNetworkBytesInspector() {
             // max number of sizes to print if enabled:
             int counter = 4;

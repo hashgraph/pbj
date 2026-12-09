@@ -37,13 +37,26 @@ public class GrpcTestUtils {
 
     /** sleep() for non-blocking GRPC calls to wait for results to arrive. */
     public static void sleep(final GrpcClient grpcClient) {
+        boolean interrupted = false;
         // Wait a tad longer than the read timeout. The Netty client has no read timeout, so it waits as long as a
         // Helidon client created here would.
         final Duration readTimeout = grpcClient instanceof PbjGrpcClient helidonClient
                 ? helidonClient.getConfig().readTimeout()
                 : READ_TIMEOUT;
-        LockSupport.parkUntil(
-                System.currentTimeMillis() + readTimeout.plusSeconds(2).toMillis());
+        // parkUntil may return early (spuriously, or at once if the thread is interrupted), so wait until the
+        // deadline has really passed.
+        final long deadline =
+                System.currentTimeMillis() + readTimeout.plusSeconds(2).toMillis();
+        while (System.currentTimeMillis() < deadline) {
+            LockSupport.parkUntil(deadline);
+            if (Thread.interrupted()) {
+                // Clear the flag so parkUntil waits again; restored below for the caller.
+                interrupted = true;
+            }
+        }
+        if (interrupted) {
+            Thread.currentThread().interrupt();
+        }
     }
 
     public static GrpcClient createGrpcClient(final int port, final ServiceInterface.RequestOptions requestOptions) {

@@ -40,13 +40,14 @@ import pbj.integration.tests.pbj.integration.tests.TestBlockRequest;
 import pbj.integration.tests.pbj.integration.tests.TestBlockStreamerInterface;
 
 /**
- * A benchmark for PBJ GRPC Client and Server.
+ * A benchmark for PBJ GRPC Client and Server, streaming test blocks.
  *
  * Global parameters:
  *  - the warmup and measurement iterations in annotations below
  *  - INVOCATIONS constant at the top of the class below
+ *  - the system property pbj.bench.networkMbps, see {@link NetworkLatencySimulator} (off by default)
  * Benchmark state parameters:
- *  - PayloadWeight enum
+ *  - maxBlockSize: the largest test block, in bytes
  *  - encodings (e.g. "gzip", or "gzip,identity")
  *  - transport: "helidon" runs the Helidon server and client, "netty" the Netty server and client
  */
@@ -65,8 +66,8 @@ public class TestBlockGrpcBench {
         // new ZstdGrpcTransformer(3).register("zstd"); // supported by PBJ by default
         new ZstdGrpcTransformer(10).register("zstd10");
 
-        // 1Gbps network:
-        NetworkLatencySimulator.simulate(1_000, true);
+        // Off unless -Dpbj.bench.networkMbps is set; it can only slow down the Helidon client.
+        NetworkLatencySimulator.simulateIfConfigured(true);
     }
 
     static TestBlockStreamerInterface.TestBlockStreamerClient createClient(
@@ -185,7 +186,8 @@ public class TestBlockGrpcBench {
                     if (throwable instanceof GrpcException grpcException
                             && grpcException.status() == GrpcStatus.CANCELLED) {
                         // The bidi calls are never completed, so closing the client at the end of a trial cancels
-                        // them. That is expected, not a failure.
+                        // them. That is expected, not a failure. This also hides a CANCELLED in the middle of a
+                        // run, which a benchmark can live with: the cancelled invocation still counts down.
                         return;
                     }
                     new RuntimeException(throwable).printStackTrace();

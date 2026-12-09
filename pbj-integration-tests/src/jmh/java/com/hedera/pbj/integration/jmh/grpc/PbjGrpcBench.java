@@ -55,6 +55,7 @@ import pbj.integration.tests.pbj.integration.tests.HelloRequest;
  *  - encodings (e.g. "gzip", or "gzip,identity")
  *  - streamCount in StreamingState below
  *  - transport: "helidon" runs the Helidon server and client, "netty" the Netty server and client
+ * The system property pbj.bench.networkMbps turns on {@link NetworkLatencySimulator} (Helidon only; off by default).
  */
 @SuppressWarnings("unused")
 @State(Scope.Benchmark)
@@ -67,8 +68,8 @@ public class PbjGrpcBench {
     private static final int INVOCATIONS = 2_000;
 
     static {
-        // 1Gbps network:
-        NetworkLatencySimulator.simulate(1_000, false);
+        // Off unless -Dpbj.bench.networkMbps is set; it can only slow down the Helidon client.
+        NetworkLatencySimulator.simulateIfConfigured(false);
     }
 
     /** The transports a benchmark can run on. The server and the client use the same one. */
@@ -85,7 +86,12 @@ public class PbjGrpcBench {
          * @return the transport
          */
         public static Transport of(final String name) {
-            return valueOf(name.toUpperCase(Locale.ROOT));
+            final Transport transport = valueOf(name.toUpperCase(Locale.ROOT));
+            if (transport == NETTY && NetworkLatencySimulator.isEnabled()) {
+                throw new IllegalStateException("The network latency simulator only slows down the Helidon client; "
+                        + "unset -D" + NetworkLatencySimulator.SPEED_PROPERTY + " to compare transports");
+            }
+            return transport;
         }
 
         /**
