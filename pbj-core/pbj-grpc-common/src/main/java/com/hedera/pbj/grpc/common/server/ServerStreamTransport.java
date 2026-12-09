@@ -10,11 +10,13 @@ import java.util.concurrent.Executor;
  * The transport side of one server stream, implemented by each transport and driven by {@link GrpcServerCall}.
  *
  * <p>{@link GrpcServerCall} calls {@link #sendHeaders} at most once, before any message, and {@link #sendTrailers} at
- * most once, last. Response methods may be called from any thread, but never concurrently with each other.
+ * most once, last. The send methods must not block: they write or enqueue, and the transport keeps their order. They
+ * may be called from any thread, but never concurrently with each other. Backpressure is applied separately by
+ * {@link #awaitWritable()}, which the call invokes from application threads outside any lock.
  */
 public interface ServerStreamTransport {
     /**
-     * Send the response headers: {@code :status 200} plus the gRPC headers.
+     * Send the response headers: {@code :status 200} plus the gRPC headers. Must not block.
      *
      * @param contentType the response content type
      * @param encoding the {@code grpc-encoding} of response messages
@@ -23,15 +25,24 @@ public interface ServerStreamTransport {
     void sendHeaders(String contentType, String encoding, String acceptEncoding);
 
     /**
-     * Send one response message. The message is already framed with its 5-byte prefix. May block per the transport's
-     * backpressure rules.
-     *
-     * @param framedMessage the framed message
+     * Wait until the stream can accept more response data, for backpressure. Called by {@link GrpcServerCall} on the
+     * thread of the application's {@code onNext}, before {@link #sendMessage}, holding no lock. May block on other
+     * threads, for example until writable or until a write timeout fails the stream. Must return immediately when
+     * called on the transport's own thread, such as a Netty event loop.
      */
-    void sendMessage(Bytes framedMessage);
+    void awaitWritable();
 
     /**
-     * Send the trailers that end the response.
+     * Send one response message. Must not block. The transport writes the 5-byte gRPC prefix (compression flag and
+     * length) followed by the payload into its own buffer, so the payload is copied once.
+     *
+     * @param payload the message payload, already compressed if {@code compressed} is true
+     * @param compressed whether the payload is compressed with the response {@code grpc-encoding}
+     */
+    void sendMessage(Bytes payload, boolean compressed);
+
+    /**
+     * Send the trailers that end the response. Must not block.
      *
      * @param status the gRPC status
      * @param message the status message, not yet percent-encoded, or null
@@ -48,9 +59,10 @@ public interface ServerStreamTransport {
     void closeConnection();
 
     /**
-     * Return inbound flow-control credit. Called once the application has handled a request message, or for data
-     * that arrived after the call completed. Bytes of a message that is never completed are not returned; the
-     * transport releases them when the stream closes. May be called from any thread.
+     * Return inbound flow-control credit. Called once the application has handled a request message, and for bytes
+     * the call discards: data arriving after the call completed, and the bytes of a message that failed. Every byte
+     * passed to {@link GrpcServerCall#onData} is credited unless the stream is cancelled. May be called from any
+     * thread.
      *
      * @param wireBytes the number of bytes handled, including message prefixes
      */

@@ -2,10 +2,12 @@
 package com.hedera.pbj.grpc.common.server;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
+import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
@@ -13,13 +15,17 @@ import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import com.hedera.pbj.runtime.grpc.ServiceInterface.MethodType;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import java.nio.charset.StandardCharsets;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -28,8 +34,15 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BiConsumer;
+import java.util.logging.Handler;
+import java.util.logging.LogRecord;
+import java.util.logging.Logger;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 
 class GrpcServerCallTest {
     private static final String SERVICE = "test.Svc";
@@ -69,12 +82,13 @@ class GrpcServerCallTest {
         call.onData(input(frame("hello")), true);
 
         assertThat(service.app.events).containsExactly("onNext:hello", "end");
-        assertThat(transport.messages).containsExactly(Bytes.wrap(frame("reply")));
+        assertThat(transport.messages).containsExactly(text("reply"));
+        assertThat(transport.compressedFlags).containsExactly(false);
         assertThat(transport.trailers)
                 .containsExactly(new FakeServerStreamTransport.Trailers(GrpcStatus.OK, null, false, 200));
         assertThat(transport.events)
                 .containsExactly(
-                        "headers:application/grpc,identity,identity", "message:10", "trailers:" + GrpcStatus.OK);
+                        "headers:application/grpc,identity,identity", "message:5", "trailers:" + GrpcStatus.OK);
         assertThat(service.options.contentType()).isEqualTo("application/grpc+proto");
         assertThat(service.options.maxMessageSizeBytes()).isEqualTo(1000);
         assertThat(call.isCompleted()).isTrue();
@@ -163,10 +177,12 @@ class GrpcServerCallTest {
     void openThrowsRuntimeExceptionGivesUnknown() {
         service.openFailure = new IllegalStateException("secret");
         final GrpcServerCall call = call(MethodType.UNARY);
-        call.start();
+        final List<LogRecord> logged = captureLogs(call::start);
 
         assertThat(transport.trailers)
                 .containsExactly(new FakeServerStreamTransport.Trailers(GrpcStatus.UNKNOWN, null, false, 200));
+        assertThat(logged).singleElement().satisfies(r -> assertThat(r.getThrown())
+                .isSameAs(service.openFailure));
     }
 
     @Test
@@ -244,36 +260,61 @@ class GrpcServerCallTest {
     @Test
     void onlyOneTrailerEver() throws Exception {
         headers.put("grpc-timeout", "1H");
-        final ExecutorService pool = Executors.newFixedThreadPool(3);
+        final ExecutorService pool = Executors.newFixedThreadPool(5);
         try {
             for (int i = 0; i < 1000; i++) {
                 transport = new FakeServerStreamTransport();
                 scheduler = new FakeScheduler();
+                metrics = new RecordingMetrics();
                 final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
                 call.start();
                 final Pipeline<? super Bytes> responses = service.responses;
-                final CyclicBarrier barrier = new CyclicBarrier(3);
-                final List<Future<?>> futures = List.of(
-                        pool.submit(() -> {
+                final FakeScheduler deadline = scheduler;
+                final CyclicBarrier barrier = new CyclicBarrier(5);
+                final List<Callable<Void>> racers = List.of(
+                        () -> {
                             barrier.await();
                             responses.onComplete();
                             return null;
-                        }),
-                        pool.submit(() -> {
+                        },
+                        () -> {
                             barrier.await();
                             responses.onError(new GrpcException(GrpcStatus.ABORTED));
                             return null;
-                        }),
-                        pool.submit(() -> {
+                        },
+                        () -> {
                             barrier.await();
-                            scheduler.fire();
+                            deadline.fire();
                             return null;
-                        }));
+                        },
+                        () -> {
+                            barrier.await();
+                            call.onCancel(GrpcStatus.CANCELLED);
+                            return null;
+                        },
+                        () -> {
+                            barrier.await();
+                            responses.onNext(text("x"));
+                            return null;
+                        });
+                final List<Future<Void>> futures = new ArrayList<>();
+                for (final Callable<Void> racer : racers) {
+                    futures.add(pool.submit(racer));
+                }
                 for (final Future<?> future : futures) {
                     future.get(10, TimeUnit.SECONDS);
                 }
-                assertThat(transport.trailers).as("iteration " + i).hasSize(1);
+                final String iteration = "iteration " + i;
                 assertThat(call.isCompleted()).isTrue();
+                assertThat(metrics.events.stream().filter(e -> e.startsWith("callCompleted:")))
+                        .as(iteration)
+                        .hasSize(1);
+                final boolean cancelWon = metrics.events.contains("callCompleted:" + GrpcStatus.CANCELLED);
+                assertThat(transport.trailers).as(iteration).hasSize(cancelWon ? 0 : 1);
+                if (!cancelWon) {
+                    // Nothing is sent after the trailers.
+                    assertThat(transport.events.getLast()).as(iteration).startsWith("trailers:");
+                }
             }
         } finally {
             pool.shutdownNow();
@@ -379,6 +420,204 @@ class GrpcServerCallTest {
     }
 
     @Test
+    void deadlineAfterHalfCloseOnlyCancelsSubscription() {
+        headers.put("grpc-timeout", "1S");
+        final GrpcServerCall call = call(MethodType.SERVER_STREAMING);
+        call.start();
+        final RecordingSubscription subscription = new RecordingSubscription();
+        service.responses.onSubscribe(subscription);
+        call.onData(input(frame("req")), true);
+
+        scheduler.fire();
+
+        assertThat(trailerStatuses()).containsExactly(GrpcStatus.DEADLINE_EXCEEDED);
+        assertThat(subscription.cancelled.get()).isEqualTo(1);
+        assertThat(service.app.events).containsExactly("onNext:req", "end");
+    }
+
+    @Test
+    void cancelAfterSuccessfulCompletionDoesNotNotifyTheApp() {
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        call.start();
+        final RecordingSubscription subscription = new RecordingSubscription();
+        service.responses.onSubscribe(subscription);
+        service.responses.onComplete();
+
+        call.onCancel(GrpcStatus.CANCELLED);
+
+        assertThat(service.app.events).isEmpty();
+        assertThat(subscription.cancelled.get()).isZero();
+        assertThat(trailerStatuses()).containsExactly(GrpcStatus.OK);
+        assertThat(metrics.events.stream().filter(e -> e.startsWith("callCompleted:")))
+                .containsExactly("callCompleted:" + GrpcStatus.OK);
+    }
+
+    @Test
+    void defaultOptionsAcceptZstd() {
+        assertThat(GrpcServiceOptions.DEFAULT.acceptEncodings()).contains("zstd", "gzip", "identity");
+        assertThat(GrpcServiceOptions.DEFAULT.acceptEncodingHeader()).contains("zstd");
+    }
+
+    @Test
+    void acceptEncodingHeaderIsPrebuiltAndOrdered() {
+        final Set<String> encodings = new LinkedHashSet<>(List.of("gzip", "identity"));
+        final GrpcServiceOptions options = new GrpcServiceOptions("identity", encodings, 10, Map.of(), null);
+        assertThat(options.acceptEncodingHeader()).isEqualTo("gzip,identity");
+        assertThat(options.acceptEncodingHeader()).isSameAs(options.acceptEncodingHeader());
+        assertThat(new GrpcServiceOptions("identity", Set.of(), 10, Map.of(), null).acceptEncodingHeader())
+                .isEqualTo("identity");
+    }
+
+    @Test
+    void compressedResponsesAreSentAsCompressedPayloads() {
+        headers.put("grpc-accept-encoding", "gzip");
+        final GrpcServerCall call =
+                call(MethodType.BIDI_STREAMING, new GrpcServiceOptions("gzip", Set.of("gzip"), 1000, Map.of(), null));
+        call.start();
+        service.responses.onNext(text("reply"));
+
+        assertThat(transport.events.getFirst()).isEqualTo("headers:application/grpc,gzip,gzip");
+        assertThat(transport.compressedFlags).containsExactly(true);
+        assertThat(GrpcCompression.getDecompressor("gzip").decompress(transport.messages.getFirst()))
+                .isEqualTo(text("reply"));
+    }
+
+    static Stream<Arguments> failingRequests() {
+        final byte[] partial = java.util.Arrays.copyOf(frame("hello"), 7);
+        return Stream.of(
+                Arguments.of("second unary request", List.of(concat(frame("one"), frame("two"))), true),
+                Arguments.of("second request in a later chunk", List.of(frame("one"), frame("two")), true),
+                Arguments.of("truncated", List.of(partial), true),
+                Arguments.of(
+                        "truncated over chunks",
+                        List.of(java.util.Arrays.copyOf(partial, 3), new byte[] {0, 0, 0, 0}),
+                        true),
+                Arguments.of("bad compression flag", List.of(GrpcFramer.frame(2, text("x"))), false),
+                Arguments.of(
+                        "compressed with identity encoding",
+                        List.of(concat(GrpcFramer.frame(GrpcFramer.COMPRESSED_FLAG, text("zz")), frame("tail"))),
+                        false),
+                Arguments.of("oversize", List.of(frame("x".repeat(2000))), false),
+                Arguments.of("data after failure", List.of(GrpcFramer.frame(2, text("x")), frame("late")), true));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("failingRequests")
+    void everyDeliveredByteIsCreditedOnErrorPaths(
+            final String name, final List<byte[]> chunks, final boolean endOfStream) {
+        final GrpcServerCall call = call(MethodType.UNARY);
+        call.start();
+        int delivered = 0;
+        for (int i = 0; i < chunks.size(); i++) {
+            final byte[] chunk = chunks.get(i);
+            delivered += chunk.length;
+            call.onData(input(chunk), endOfStream && i == chunks.size() - 1);
+        }
+
+        assertThat(call.isCompleted()).isTrue();
+        assertThat(transport.trailers).hasSize(1);
+        assertThat(transport.totalConsumed()).isEqualTo(delivered);
+    }
+
+    @Test
+    void partialMessageIsCreditedWhenDataArrivesAfterCompletion() {
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        call.start();
+        final byte[] partial = java.util.Arrays.copyOf(frame("hello"), 7);
+        call.onData(input(partial), false);
+        service.responses.onComplete();
+        call.onData(input(frame("late")), false);
+
+        assertThat(transport.totalConsumed()).isEqualTo(partial.length + frame("late").length);
+    }
+
+    @Test
+    void blockedWriterDoesNotBlockTerminalPaths() throws Exception {
+        headers.put("grpc-timeout", "1S");
+        final GrpcServerCall call = call(MethodType.BIDI_STREAMING);
+        call.start();
+        final CountDownLatch gate = new CountDownLatch(1);
+        transport.writableGate = gate;
+        final Thread writer = Thread.ofPlatform().start(() -> service.responses.onNext(text("reply")));
+        try {
+            assertThat(transport.awaitingWritable.await(5, TimeUnit.SECONDS)).isTrue();
+
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+                call.onData(input(GrpcFramer.frame(2, text("x"))), false);
+                scheduler.fire();
+            });
+
+            assertThat(trailerStatuses()).containsExactly(GrpcStatus.UNIMPLEMENTED);
+        } finally {
+            gate.countDown();
+            writer.join(5000);
+        }
+        assertThat(writer.isAlive()).isFalse();
+        assertThat(transport.messages).isEmpty();
+        assertThat(transport.trailers).hasSize(1);
+    }
+
+    @Test
+    void offloadRunsOpenAndMessagesOnTheExecutorInOrder() throws Exception {
+        final ExecutorService offload = Executors.newSingleThreadExecutor(r -> new Thread(r, "offload"));
+        try {
+            transport = new FakeServerStreamTransport(offload);
+            final GrpcServerCall call = call(MethodType.CLIENT_STREAMING);
+            final List<Integer> creditsSeenInOnNext = new CopyOnWriteArrayList<>();
+            service.onNext = () -> creditsSeenInOnNext.add(transport.consumed.size());
+            service.onEndStream = responses -> responses.onComplete();
+            call.start();
+            call.onData(input(frame("a")), false);
+            call.onData(input(frame("bb")), true);
+            offload.submit(() -> {}).get(5, TimeUnit.SECONDS);
+
+            assertThat(service.threads)
+                    .containsExactly("open:offload", "onNext:offload", "onNext:offload", "end:offload");
+            assertThat(service.app.events).containsExactly("onNext:a", "onNext:bb", "end");
+            assertThat(creditsSeenInOnNext).containsExactly(0, 1);
+            assertThat(transport.consumed).containsExactly(frame("a").length, frame("bb").length);
+            assertThat(transport.consumedThreads).containsOnly("offload");
+            assertThat(trailerStatuses()).containsExactly(GrpcStatus.OK);
+        } finally {
+            offload.shutdownNow();
+        }
+    }
+
+    @Test
+    void offloadDeadlineDuringOpenIsDeliveredAfterOpenReturns() throws Exception {
+        headers.put("grpc-timeout", "1S");
+        final ExecutorService offload = Executors.newSingleThreadExecutor(r -> new Thread(r, "offload"));
+        try {
+            transport = new FakeServerStreamTransport(offload);
+            final CountDownLatch inOpen = new CountDownLatch(1);
+            final CountDownLatch releaseOpen = new CountDownLatch(1);
+            service.duringOpen = () -> {
+                inOpen.countDown();
+                try {
+                    assertThat(releaseOpen.await(5, TimeUnit.SECONDS)).isTrue();
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            };
+            final GrpcServerCall call = call(MethodType.UNARY);
+            call.start();
+            assertThat(inOpen.await(5, TimeUnit.SECONDS)).isTrue();
+
+            scheduler.fire();
+            assertThat(trailerStatuses()).containsExactly(GrpcStatus.DEADLINE_EXCEEDED);
+            assertThat(service.app.events).isEmpty();
+
+            releaseOpen.countDown();
+            offload.submit(() -> {}).get(5, TimeUnit.SECONDS);
+            assertThat(service.app.events).containsExactly("onError:" + GrpcStatus.DEADLINE_EXCEEDED);
+            assertThat(service.threads).containsExactly("open:offload", "onError:offload");
+            assertThat(call.isCompleted()).isTrue();
+        } finally {
+            offload.shutdownNow();
+        }
+    }
+
+    @Test
     void metadataNotBuiltUnlessRequested() {
         headers.put("x-custom", "v");
         headers.put("grpc-timeout", "1S");
@@ -408,6 +647,34 @@ class GrpcServerCallTest {
         final GrpcRouter.Route route = new GrpcRouter.Route(service, method, options, SERVICE, METHOD);
         return new GrpcServerCall(
                 route, headers, "grpc", "localhost", null, Optional.empty(), transport, scheduler, metrics);
+    }
+
+    /** Run an action, capturing what GrpcServerCall logs instead of printing it. */
+    private static List<LogRecord> captureLogs(final Runnable action) {
+        final Logger logger = Logger.getLogger(GrpcServerCall.class.getName());
+        final List<LogRecord> records = new CopyOnWriteArrayList<>();
+        final Handler handler = new Handler() {
+            @Override
+            public void publish(final LogRecord logRecord) {
+                records.add(logRecord);
+            }
+
+            @Override
+            public void flush() {}
+
+            @Override
+            public void close() {}
+        };
+        final boolean useParent = logger.getUseParentHandlers();
+        logger.setUseParentHandlers(false);
+        logger.addHandler(handler);
+        try {
+            action.run();
+        } finally {
+            logger.removeHandler(handler);
+            logger.setUseParentHandlers(useParent);
+        }
+        return records;
     }
 
     private List<GrpcStatus> trailerStatuses() {
@@ -573,18 +840,21 @@ class GrpcServerCallTest {
 
         @Override
         public void onNext(final Bytes item) {
+            service.threads.add("onNext:" + Thread.currentThread().getName());
             events.add("onNext:" + item.asUtf8String());
             service.onNext.run();
         }
 
         @Override
         public void clientEndStreamReceived() {
+            service.threads.add("end:" + Thread.currentThread().getName());
             events.add("end");
             service.onEndStream.accept(service.responses);
         }
 
         @Override
         public void onError(final Throwable throwable) {
+            service.threads.add("onError:" + Thread.currentThread().getName());
             events.add("onError:" + ((GrpcException) throwable).status());
         }
 
@@ -602,6 +872,7 @@ class GrpcServerCallTest {
         volatile Runnable onNext = () -> {};
         volatile java.util.function.Consumer<Pipeline<? super Bytes>> onEndStream = responses -> {};
         final AtomicInteger openCount = new AtomicInteger();
+        final List<String> threads = new CopyOnWriteArrayList<>();
         volatile AppPipeline app = new AppPipeline(this);
         volatile RequestOptions options;
         volatile Pipeline<? super Bytes> responses;
@@ -636,6 +907,7 @@ class GrpcServerCallTest {
         public Pipeline<? super Bytes> open(
                 final Method method, final RequestOptions opts, final Pipeline<? super Bytes> responses) {
             openCount.incrementAndGet();
+            threads.add("open:" + Thread.currentThread().getName());
             this.options = opts;
             this.responses = responses;
             this.app = new AppPipeline(this);

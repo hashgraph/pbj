@@ -101,7 +101,9 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
     /** Whether response headers were sent, so a terminal status goes in trailers rather than Trailers-Only. */
     private volatile boolean headersSent;
 
-    private volatile String responseEncoding = GrpcCompression.IDENTITY;
+    /** The compressor for response messages, or null for identity. Set before open. */
+    @Nullable
+    private volatile GrpcCompression.Compressor responseCompressor;
 
     @Nullable
     private volatile DeadlineScheduler.Cancellable deadline;
@@ -124,7 +126,12 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
     private GrpcDeframer deframer;
     private GrpcCompression.Decompressor decompressor;
     private int requestMessageCount;
-    private boolean halfClosed;
+
+    /** Bytes taken by the deframer that are not yet accounted to a message; credited if the request fails. */
+    private long uncreditedBytes;
+
+    /** Whether the client finished sending. Written by the transport thread, read by the deadline. */
+    private volatile boolean halfClosed;
 
     private final Runnable deliverEndOfStream = this::deliverEndOfStream;
 
@@ -208,11 +215,12 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
         final GrpcServiceOptions options = route.options();
         final String encoding = GrpcServerHeaders.responseEncoding(headers, options.encoding());
-        responseEncoding = encoding;
+        if (!GrpcCompression.IDENTITY.equals(encoding)) {
+            responseCompressor = requireNonNull(GrpcCompression.getCompressor(encoding));
+        }
         deframer = new GrpcDeframer(maxMessageSizeBytes, GrpcStatus.RESOURCE_EXHAUSTED, this::onWireMessage);
 
-        transport.sendHeaders(
-                contentTypeHeader, encoding, GrpcServerHeaders.acceptEncodingHeader(options.acceptEncodings()));
+        transport.sendHeaders(contentTypeHeader, encoding, options.acceptEncodingHeader());
         headersSent = true;
 
         // The deadline can expire while open runs. It completes the response at once, and the request pipeline is
@@ -283,7 +291,9 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
         }
         metrics.deadlineExceeded(transportName, route.serviceName(), route.methodName());
         cancelSubscription();
-        notifyRequests(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED));
+        if (!halfClosed) {
+            notifyRequests(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED));
+        }
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -297,14 +307,18 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
      */
     public void onData(@NonNull final GrpcDeframer.Input data, final boolean endOfStream) {
         if (completed.get() || deframer == null) {
-            final int ignored = data.available();
-            if (ignored > 0) {
-                transport.messageConsumed(ignored);
-            }
+            // Return credit for ignored data, and for any partial message left when the call completed.
+            final long ignored = data.available() + uncreditedBytes;
+            uncreditedBytes = 0;
+            creditBytes(ignored);
             return;
         }
+        final int available = data.available();
+        boolean added = false;
         try {
             deframer.add(data);
+            uncreditedBytes += available;
+            added = true;
             if (endOfStream) {
                 if (deframer.isMidMessage()) {
                     throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Truncated gRPC request message");
@@ -316,29 +330,48 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
                 executor.execute(deliverEndOfStream);
             }
         } catch (final RuntimeException e) {
+            // Credit everything not handed to the application: the failed message, a partial one, unread data.
+            // If the deframer failed, all of this chunk is discarded: the bytes it read and those left unread.
+            final long discarded = uncreditedBytes + (added ? 0 : available);
+            uncreditedBytes = 0;
+            creditBytes(discarded);
             failRequest(e);
         }
     }
 
-    /** Receives each complete request message from the deframer, on the transport thread. */
+    /**
+     * Receives each complete request message from the deframer, on the transport thread. A message that fails here
+     * stays in {@link #uncreditedBytes} and is credited by {@link #onData}.
+     */
     private void onWireMessage(final int compressionFlag, @NonNull final Bytes payload) {
         final int wireBytes = GrpcDeframer.PREFIX_LENGTH + (int) payload.length();
         if (completed.get()) {
+            uncreditedBytes -= wireBytes;
             transport.messageConsumed(wireBytes);
             return;
         }
         if (singleRequest && requestMessageCount != 0) {
             throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Expected exactly one request message");
         }
-        requestMessageCount++;
-        metrics.messageReceived(transportName, route.serviceName(), route.methodName(), wireBytes);
         final Bytes message = compressionFlag == GrpcFramer.COMPRESSED_FLAG
                 ? GrpcCompression.decompress(decompressor, payload, maxMessageSizeBytes)
                 : payload;
+        requestMessageCount++;
+        // From here the message's credit is returned after the application has handled it.
+        uncreditedBytes -= wireBytes;
+        metrics.messageReceived(transportName, route.serviceName(), route.methodName(), wireBytes);
         if (executor == GrpcServiceOptions.DIRECT_EXECUTOR) {
             deliverMessage(message, wireBytes);
         } else {
             executor.execute(() -> deliverMessage(message, wireBytes));
+        }
+    }
+
+    private void creditBytes(long bytes) {
+        while (bytes > 0) {
+            final int chunk = (int) Math.min(bytes, Integer.MAX_VALUE);
+            transport.messageConsumed(chunk);
+            bytes -= chunk;
         }
     }
 
@@ -375,11 +408,13 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
      */
     public void onCancel(@NonNull final GrpcStatus status) {
         requireNonNull(status);
-        if (completed.compareAndSet(false, true)) {
-            cancelDeadline();
-            metrics.callCompleted(
-                    transportName, route.serviceName(), route.methodName(), status, System.nanoTime() - receivedNanos);
+        if (!completed.compareAndSet(false, true)) {
+            // The call already ended; the application has been told.
+            return;
         }
+        cancelDeadline();
+        metrics.callCompleted(
+                transportName, route.serviceName(), route.methodName(), status, System.nanoTime() - receivedNanos);
         cancelSubscription();
         if (!halfClosed) {
             notifyRequests(new GrpcException(status));
@@ -414,17 +449,24 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
         if (completed.get()) {
             return;
         }
-        final Bytes frame = Bytes.wrap(GrpcFramer.frameMessage(response, responseEncoding));
+        final GrpcCompression.Compressor compressor = responseCompressor;
+        final Bytes payload = compressor == null ? response : compressor.compress(response);
+        // Backpressure may block here, never while holding the lock that terminal paths need.
+        transport.awaitWritable();
         writeLock.lock();
         try {
             if (completed.get()) {
                 return;
             }
-            transport.sendMessage(frame);
+            transport.sendMessage(payload, compressor != null);
         } finally {
             writeLock.unlock();
         }
-        metrics.messageSent(transportName, route.serviceName(), route.methodName(), (int) frame.length());
+        metrics.messageSent(
+                transportName,
+                route.serviceName(),
+                route.methodName(),
+                GrpcDeframer.PREFIX_LENGTH + (int) payload.length());
     }
 
     @Override
