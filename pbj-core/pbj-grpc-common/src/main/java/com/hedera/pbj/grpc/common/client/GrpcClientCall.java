@@ -96,6 +96,11 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
     @Nullable
     private volatile DeadlineScheduler.Cancellable deadlineTask;
 
+    /** When the deadline started, by {@link System#nanoTime()}, and its length, or -1 for no deadline. */
+    private volatile long deadlineStartNanos;
+
+    private volatile long deadlineNanos = -1;
+
     /** Held while a reply callback runs, so callbacks never overlap. */
     private final ReentrantLock deliveryLock = new ReentrantLock();
 
@@ -188,6 +193,8 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
             throw e;
         }
         if (timeoutNanos >= 0) {
+            deadlineStartNanos = startNanos;
+            deadlineNanos = timeoutNanos;
             final long remaining = Math.max(0, timeoutNanos - (System.nanoTime() - startNanos));
             deadlineTask = scheduler.schedule(remaining, this::deadlineExceeded);
             if (completed.get()) {
@@ -246,6 +253,19 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
 
     private void deadlineExceeded() {
         abort(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED), true);
+    }
+
+    /**
+     * The status to report for one from the server. The server enforces the deadline too, so its cancel may arrive
+     * just before the local deadline fires: once the deadline has passed, {@code CANCELLED} is reported as
+     * {@code DEADLINE_EXCEEDED}, as grpc-java does.
+     */
+    @NonNull
+    private GrpcStatus statusAfterDeadline(@NonNull final GrpcStatus status) {
+        final long timeout = deadlineNanos;
+        return status == GrpcStatus.CANCELLED && timeout >= 0 && System.nanoTime() - deadlineStartNanos >= timeout
+                ? GrpcStatus.DEADLINE_EXCEEDED
+                : status;
     }
 
     /**
@@ -392,7 +412,12 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
         if (completed.get()) {
             return;
         }
-        finish(statusError(trailers));
+        final GrpcException error = statusError(trailers);
+        if (error != null && statusAfterDeadline(error.status()) != error.status()) {
+            finish(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED, error.getMessage()));
+        } else {
+            finish(error);
+        }
     }
 
     /**
@@ -403,7 +428,7 @@ public final class GrpcClientCall<Req, Rep> implements GrpcCall<Req, Rep> {
      * @param cause the failure, if any
      */
     public void onTransportError(@NonNull final GrpcStatus status, @Nullable final Throwable cause) {
-        abort(new GrpcException(requireNonNull(status), cause), false);
+        abort(new GrpcException(statusAfterDeadline(requireNonNull(status)), cause), false);
     }
 
     /** Receives each complete reply from the deframer, on the transport thread. */

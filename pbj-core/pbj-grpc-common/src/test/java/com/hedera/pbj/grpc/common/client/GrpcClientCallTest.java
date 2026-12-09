@@ -247,6 +247,34 @@ class GrpcClientCallTest {
         }
     }
 
+    /**
+     * The server enforces the deadline too, and its cancel can arrive before the local deadline fires: once the
+     * deadline has passed, a cancel from the server is reported as the deadline, as grpc-java does.
+     */
+    @Test
+    void serverCancelAfterTheDeadlineIsDeadlineExceeded() throws InterruptedException {
+        final GrpcClientCall<String, String> reset = call(Map.of(), Duration.ofMillis(1));
+        reset.start();
+        Thread.sleep(5);
+        reset.onTransportError(GrpcStatus.CANCELLED, null);
+
+        final GrpcClientCall<String, String> trailers = call(Map.of(), Duration.ofMillis(1));
+        trailers.start();
+        Thread.sleep(5);
+        trailers.onTrailers(headers("grpc-status", Integer.toString(GrpcStatus.CANCELLED.ordinal())));
+
+        assertThat(replies.events).containsExactly("error:DEADLINE_EXCEEDED", "end", "error:DEADLINE_EXCEEDED");
+    }
+
+    @Test
+    void serverCancelBeforeTheDeadlineIsCancelled() {
+        final GrpcClientCall<String, String> call = call(Map.of(), Duration.ofSeconds(30));
+        call.start();
+        call.onTransportError(GrpcStatus.CANCELLED, null);
+
+        assertThat(replies.events).containsExactly("error:CANCELLED");
+    }
+
     @Test
     void transportErrorGivesUnavailable() {
         final GrpcClientCall<String, String> call = started();
