@@ -226,6 +226,40 @@ class NettyGrpcClientTest {
     }
 
     @Test
+    void foreignEventLoopsNeverBlock() throws Exception {
+        final EventLoopGroup foreign = new MultiThreadIoEventLoopGroup(1, NioIoHandler.newFactory());
+        closeables.add(() -> foreign.shutdownGracefully(0, 1, TimeUnit.SECONDS).sync());
+        // Accepts TCP connections in its backlog but never answers, so the TLS handshake never completes.
+        final ServerSocket silent = new ServerSocket(0, 50, InetAddress.getLoopbackAddress());
+        closeables.add(silent);
+        final PbjNettyGrpcClient client = track(PbjNettyGrpcClient.builder()
+                .target(HOST, silent.getLocalPort())
+                .tls(PbjClientTls.insecureTrustAll())
+                .connectTimeout(Duration.ofSeconds(20))
+                .writeTimeout(Duration.ofSeconds(20))
+                .maxPendingOutboundBytesPerStream(1024)
+                .build());
+        final Replies replies = new Replies();
+        final HelloRequest big = request("x".repeat(2000));
+
+        // From another library's event loop: neither the connect wait nor backpressure may block it.
+        final long start = System.nanoTime();
+        foreign.submit(() -> {
+                    final GrpcCall<HelloRequest, HelloReply> call = call(client, BIDI, replies);
+                    for (int i = 0; i < 3; i++) {
+                        call.sendRequest(big, false);
+                    }
+                })
+                .get(5, TimeUnit.SECONDS);
+        assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(2));
+        // More than twice the limit behind on an event loop fails the call rather than waiting.
+        assertThat(replies.awaitError().status()).isEqualTo(GrpcStatus.UNAVAILABLE);
+
+        // Closing from a foreign event loop does not wait for the client's own event loop to stop.
+        foreign.submit(client::close).get(2, TimeUnit.SECONDS);
+    }
+
+    @Test
     void connectFailureIsUnavailable() throws Exception {
         final PbjNettyGrpcClient client =
                 track(PbjNettyGrpcClient.builder().target(HOST, unusedPort()).build());

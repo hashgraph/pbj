@@ -40,7 +40,7 @@ import java.util.function.Consumer;
  *
  * <p>Outbound backpressure counts the bytes of request messages not yet written to the socket. Application threads
  * wait in {@link #awaitWritable()} while that count is above the limit; the call fails if one waits longer than the
- * write timeout. On the event loop nothing waits; the call fails if the count passes twice the limit.
+ * write timeout. On any Netty event loop nothing waits; the call fails if the count passes twice the limit.
  *
  * <p>Inbound credit is returned only once the application has handled a reply ({@link #messageConsumed}); credit from
  * other threads is added up and returned by one event loop task.
@@ -174,7 +174,7 @@ final class NettyClientStream implements ClientStreamTransport {
 
     @Override
     public void awaitWritable() {
-        if (eventLoop.inEventLoop() || pendingBytes.get() <= maxPendingBytes || closed) {
+        if (NettyThreads.isEventLoop() || pendingBytes.get() <= maxPendingBytes || closed) {
             return;
         }
         final Thread current = Thread.currentThread();
@@ -207,8 +207,8 @@ final class NettyClientStream implements ClientStreamTransport {
         final int length = (int) payload.length();
         final int size = GrpcDeframer.PREFIX_LENGTH + length;
         final long pending = pendingBytes.addAndGet(size);
-        if (pending > 2 * maxPendingBytes && eventLoop.inEventLoop()) {
-            // The event loop cannot wait, and the server is far behind: give up on this call.
+        if (pending > 2 * maxPendingBytes && NettyThreads.isEventLoop()) {
+            // An event loop cannot wait, and the server is far behind: give up on this call.
             pendingBytes.addAndGet(-size);
             fail(new IOException("Too many request bytes waiting to be sent: the server is not reading"));
             return;
@@ -259,6 +259,11 @@ final class NettyClientStream implements ClientStreamTransport {
                 pendingCredit.set(0);
             }
         }
+    }
+
+    /** Request bytes queued or handed to Netty and not yet written or dropped, for tests. */
+    long pendingOutboundBytes() {
+        return pendingBytes.get();
     }
 
     private void returnPendingCredit() {
@@ -352,8 +357,9 @@ final class NettyClientStream implements ClientStreamTransport {
     /** The server is not reading: fail the call and reset the stream. */
     private void fail(@NonNull final Exception cause) {
         markClosed();
-        write(new ResetWrite());
+        // The real cause first, so the stream closing after the reset cannot report a generic one.
         call.onTransportError(GrpcStatus.UNAVAILABLE, cause);
+        write(new ResetWrite());
     }
 
     /** Reset the stream now. Event loop only. */
@@ -384,6 +390,11 @@ final class NettyClientStream implements ClientStreamTransport {
             return;
         }
         writes.add(write);
+        if (closed && handler == null) {
+            // Connecting failed, maybe while this write was being prepared, and nothing will drain the queue.
+            abortWrites();
+            return;
+        }
         if (drainScheduled.compareAndSet(false, true)) {
             try {
                 eventLoop.execute(drainTask);
@@ -404,7 +415,11 @@ final class NettyClientStream implements ClientStreamTransport {
     /** Run every queued write in order, once the connection is ready. Event loop only. */
     private void drainWrites() {
         if (handler == null) {
-            // Not connected yet; connected() drains.
+            if (closed) {
+                // Connecting failed: drop what was queued after the failure.
+                abortWrites();
+            }
+            // Otherwise not connected yet; connected() drains.
             return;
         }
         Write write;

@@ -26,7 +26,6 @@ import io.netty.channel.EventLoop;
 import io.netty.channel.EventLoopGroup;
 import io.netty.handler.ssl.ApplicationProtocolNames;
 import io.netty.handler.ssl.SslHandler;
-import io.netty.util.concurrent.EventExecutor;
 import io.netty.util.concurrent.ScheduledFuture;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -151,7 +150,7 @@ public final class ClientConnection {
             // Closed while this call was created; close() may have missed it.
             call.cancel();
         }
-        if (!attempt.ready.isDone() && !inEventLoop()) {
+        if (!attempt.ready.isDone() && !NettyThreads.isEventLoop()) {
             attempt.awaitReady();
         }
         return call;
@@ -208,20 +207,6 @@ public final class ClientConnection {
     }
 
     /**
-     * Check whether the calling thread is one of the event loops of this connection's group.
-     *
-     * @return true on an event loop
-     */
-    public boolean inEventLoop() {
-        for (final EventExecutor executor : group) {
-            if (executor.inEventLoop()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /**
      * Get the number of open channels: the current connection plus any older ones still finishing calls.
      *
      * @return the open channel count
@@ -270,7 +255,7 @@ public final class ClientConnection {
             attempt.ready.completeExceptionally(e);
             return attempt;
         }
-        // Resolving a host name may block, and this may be an event loop or hold the lock: do it elsewhere.
+        // Resolving a host name may block, and the caller may be an event loop or hold the lock: do it elsewhere.
         CompletableFuture.supplyAsync(this::resolve).whenComplete((address, error) -> {
             if (error != null) {
                 attempt.ready.completeExceptionally(error);

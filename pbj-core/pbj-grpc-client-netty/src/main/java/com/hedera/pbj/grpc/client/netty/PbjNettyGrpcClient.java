@@ -5,6 +5,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.client.netty.internal.ClientConnection;
 import com.hedera.pbj.grpc.client.netty.internal.ClientSettings;
+import com.hedera.pbj.grpc.client.netty.internal.NettyThreads;
 import com.hedera.pbj.grpc.client.netty.internal.OffloadExecutor;
 import com.hedera.pbj.grpc.client.netty.internal.Transports;
 import com.hedera.pbj.grpc.common.client.GrpcClientCallConfig;
@@ -34,8 +35,8 @@ import javax.net.ssl.SSLException;
  *
  * <p>All calls share one HTTP/2 connection, opened by the first call and opened again by the next call after it fails
  * or closes. The client is safe to use from any number of threads: Netty's event loop owns the connection's state.
- * {@link #createCall} blocks until the connection is open, at most the connect timeout, except on an event loop,
- * where it never blocks; if connecting fails, the call's reply pipeline gets
+ * {@link #createCall} blocks until the connection is open, at most the connect timeout, except on any Netty event
+ * loop, where it never blocks; if connecting fails, the call's reply pipeline gets
  * {@code onError(GrpcException(UNAVAILABLE))}.
  *
  * <p>Replies are delivered on the client's own pool of platform threads by default, one call's callbacks at a time
@@ -183,7 +184,7 @@ public final class PbjNettyGrpcClient implements GrpcClient {
         }
         if (ownsGroup) {
             final var terminated = group.shutdownGracefully(0, OWNED_LOOP_SHUTDOWN_MILLIS, TimeUnit.MILLISECONDS);
-            if (!connection.inEventLoop()) {
+            if (!NettyThreads.isEventLoop()) {
                 terminated.awaitUninterruptibly(OWNED_LOOP_SHUTDOWN_MILLIS);
             }
         }
