@@ -1,12 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.grpc.helidon;
 
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_JSON;
 import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_PROTO;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT_JSON;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT_PROTO;
 import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.INFO;
 import static java.util.Objects.requireNonNull;
@@ -20,21 +15,19 @@ import com.hedera.pbj.grpc.common.server.UnsupportedContentTypeException;
 import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
 import com.hedera.pbj.grpc.common.web.GrpcWebCors;
 import com.hedera.pbj.grpc.common.web.GrpcWebLimits;
+import com.hedera.pbj.grpc.common.web.GrpcWebNegotiation;
 import com.hedera.pbj.grpc.helidon.config.PbjConfig;
 import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
-import com.hedera.pbj.runtime.grpc.ServiceInterface.MethodType;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import io.helidon.common.context.Context;
 import io.helidon.common.context.Contexts;
-import io.helidon.common.media.type.MediaType;
 import io.helidon.http.HeaderNames;
-import io.helidon.http.HttpMediaType;
 import io.helidon.http.Status;
 import io.helidon.webserver.http.HttpRules;
 import io.helidon.webserver.http.HttpService;
@@ -164,26 +157,13 @@ public final class PbjGrpcWebService implements HttpService {
         }
     }
 
-    /** Answers a CORS preflight request. */
+    /** Answers a CORS preflight request, as decided by the shared {@link GrpcWebCors}. */
     private void preflight(@NonNull final ServerRequest req, @NonNull final ServerResponse res) {
-        addVaryOrigin(res);
-        final Optional<String> origin = req.headers().first(HeaderNames.ORIGIN);
-        if (origin.isEmpty() || !isAllowedOrigin(origin.get())) {
-            res.status(Status.FORBIDDEN_403).send();
-            return;
-        }
-        cors.preflightHeaders(origin.get(), (name, value) -> res.header(HeaderNames.create(name), value));
-        res.status(Status.NO_CONTENT_204).send();
-    }
-
-    private boolean isAllowedOrigin(@NonNull final String origin) {
-        return cors.isAllowed(origin);
-    }
-
-    private void addVaryOrigin(@NonNull final ServerResponse res) {
-        if (cors.varyOrigin()) {
-            res.header(HeaderNames.VARY, HeaderNames.ORIGIN.defaultCase());
-        }
+        final int status = cors.preflight(
+                req.headers().first(HeaderNames.ORIGIN).orElse(null),
+                (name, value) -> res.header(HeaderNames.create(name), value));
+        res.status(status == GrpcWebCors.PREFLIGHT_ALLOWED ? Status.NO_CONTENT_204 : Status.FORBIDDEN_403)
+                .send();
     }
 
     /**
@@ -239,12 +219,9 @@ public final class PbjGrpcWebService implements HttpService {
         /** Handles the call on the request thread, returning once the response is complete. */
         void handle() {
             route.requestCounter().increment();
-            addVaryOrigin(res);
-            req.headers()
-                    .first(HeaderNames.ORIGIN)
-                    .filter(PbjGrpcWebService.this::isAllowedOrigin)
-                    .ifPresent(origin ->
-                            cors.responseHeaders(origin, (name, value) -> res.header(HeaderNames.create(name), value)));
+            cors.callHeaders(
+                    req.headers().first(HeaderNames.ORIGIN).orElse(null),
+                    (name, value) -> res.header(HeaderNames.create(name), value));
 
             if (!admission.tryAcquire()) {
                 fail(new GrpcException(GrpcStatus.RESOURCE_EXHAUSTED, "Too many concurrent gRPC-Web calls"));
@@ -287,16 +264,8 @@ public final class PbjGrpcWebService implements HttpService {
         private void handleAdmitted() {
             final GrpcCompression.Decompressor decompressor;
             try {
-                requestContentType = negotiateRequestContentType();
-                contentType = negotiateResponseContentType();
-                final MethodType methodType = route.method().type();
-                if (methodType == ServiceInterface.MethodType.CLIENT_STREAMING
-                        || methodType == ServiceInterface.MethodType.BIDI_STREAMING) {
-                    throw new GrpcException(
-                            GrpcStatus.UNIMPLEMENTED,
-                            "gRPC-Web does not support client streaming method "
-                                    + route.method().name());
-                }
+                negotiateContentTypes();
+                GrpcWebNegotiation.checkMethodType(route.method());
                 decompressor = negotiateDecompressor();
                 outgoingEncoding = GrpcServerHeaders.responseEncoding(
                         new HelidonRequestHeaders(req.headers()), serviceConfig.encoding());
@@ -470,46 +439,30 @@ public final class PbjGrpcWebService implements HttpService {
             return false;
         }
 
-        @NonNull
-        private String negotiateRequestContentType() {
+        /**
+         * Negotiate the request and response content types with the rules shared by every gRPC-Web transport. The
+         * response keeps the request's protobuf or JSON codec; only its transfer mode follows the Accept header.
+         */
+        private void negotiateContentTypes() {
             final String ct = req.headers()
                     .contentType()
                     .map(type -> type.mediaType().text())
                     .orElse("");
-            requestTextMode = GrpcWebCodec.isText(ct);
-            return GrpcWebCodec.responseContentType(ct);
-        }
-
-        /** Negotiate the transfer encoding without changing the protobuf/JSON codec used by the service. */
-        @NonNull
-        private String negotiateResponseContentType() {
-            if (!req.headers().contains(HeaderNames.ACCEPT)) {
-                responseTextMode = requestTextMode;
-                return requestContentType;
+            final String accept = req.headers().contains(HeaderNames.ACCEPT)
+                    ? String.join(",", req.headers().all(HeaderNames.ACCEPT, List::of))
+                    : null;
+            final GrpcWebNegotiation negotiated = GrpcWebNegotiation.negotiate(ct, accept);
+            if (negotiated.rejectHttpStatus() == GrpcWebNegotiation.HTTP_UNSUPPORTED_MEDIA_TYPE) {
+                throw new UnsupportedContentTypeException(negotiated.rejectMessage());
             }
-            final boolean json = APPLICATION_GRPC_WEB_JSON.equals(requestContentType)
-                    || APPLICATION_GRPC_WEB_TEXT_JSON.equals(requestContentType);
-            final HttpMediaType binary =
-                    HttpMediaType.create(json ? APPLICATION_GRPC_WEB_JSON : APPLICATION_GRPC_WEB_PROTO);
-            final HttpMediaType text =
-                    HttpMediaType.create(json ? APPLICATION_GRPC_WEB_TEXT + "+json" : APPLICATION_GRPC_WEB_TEXT_PROTO);
-            final HttpMediaType preferred = requestTextMode ? text : binary;
-            final HttpMediaType alternative = requestTextMode ? binary : text;
-            final Optional<MediaType> accepted = json
-                    ? req.headers().bestAccepted(preferred, alternative)
-                    : req.headers()
-                            .bestAccepted(
-                                    preferred,
-                                    alternative,
-                                    HttpMediaType.create(APPLICATION_GRPC_WEB),
-                                    HttpMediaType.create(APPLICATION_GRPC_WEB_TEXT));
-            if (accepted.isEmpty()) {
+            requestTextMode = negotiated.textRequest();
+            requestContentType = negotiated.requestContentType();
+            if (negotiated.rejectHttpStatus() == GrpcWebNegotiation.HTTP_NOT_ACCEPTABLE) {
                 httpStatus = Status.NOT_ACCEPTABLE_406;
-                throw new GrpcException(
-                        GrpcStatus.INVALID_ARGUMENT, "No supported gRPC-Web response content type in Accept");
+                throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, negotiated.rejectMessage());
             }
-            responseTextMode = accepted.get().text().startsWith(APPLICATION_GRPC_WEB_TEXT);
-            return responseTextMode ? text.text() : binary.text();
+            responseTextMode = negotiated.textResponse();
+            contentType = negotiated.contentType();
         }
 
         @NonNull

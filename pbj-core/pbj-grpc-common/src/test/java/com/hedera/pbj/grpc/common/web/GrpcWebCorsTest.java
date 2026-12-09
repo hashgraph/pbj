@@ -93,4 +93,39 @@ final class GrpcWebCorsTest {
         assertThat(headers)
                 .containsEntry("access-control-allow-headers", "content-type, x-grpc-web, x-user-agent, grpc-timeout");
     }
+
+    @Test
+    void preflightAllowsAListedOriginAndVariesOnOrigin() {
+        final GrpcWebCors cors = GrpcWebCors.of(Set.of("https://example.test"));
+        final Map<String, String> headers = new LinkedHashMap<>();
+        assertThat(cors.preflight("https://example.test", headers::put)).isEqualTo(GrpcWebCors.PREFLIGHT_ALLOWED);
+        assertThat(headers)
+                .containsEntry("vary", "Origin")
+                .containsEntry("access-control-allow-origin", "https://example.test")
+                .containsEntry("access-control-allow-methods", "POST, OPTIONS");
+        assertThat(headers.keySet().iterator().next()).isEqualTo("vary");
+    }
+
+    @Test
+    void preflightForbidsAMissingOrUnlistedOrigin() {
+        final GrpcWebCors cors = GrpcWebCors.of(Set.of("https://example.test"));
+        final Map<String, String> headers = new LinkedHashMap<>();
+        assertThat(cors.preflight(null, headers::put)).isEqualTo(GrpcWebCors.PREFLIGHT_FORBIDDEN);
+        assertThat(cors.preflight("https://other.test", headers::put)).isEqualTo(GrpcWebCors.PREFLIGHT_FORBIDDEN);
+        assertThat(headers).containsOnlyKeys("vary");
+    }
+
+    @Test
+    void callHeadersExposeTheStatusOnlyToAnAllowedOrigin() {
+        final GrpcWebCors any = GrpcWebCors.of(Set.of(GrpcWebCors.ANY_ORIGIN));
+        final Map<String, String> headers = new LinkedHashMap<>();
+        any.callHeaders("https://example.test", headers::put);
+        assertThat(headers)
+                .containsEntry("access-control-allow-origin", "*")
+                .containsEntry("access-control-expose-headers", "grpc-status, grpc-message")
+                .doesNotContainKey("vary");
+        headers.clear();
+        GrpcWebCors.of(Set.of("https://example.test")).callHeaders("https://other.test", headers::put);
+        assertThat(headers).containsOnlyKeys("vary");
+    }
 }

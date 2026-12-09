@@ -6,6 +6,8 @@ import static java.util.Objects.requireNonNull;
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.server.GrpcServerCall;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.common.server.GrpcWebServerCall;
+import com.hedera.pbj.grpc.common.server.ServerStreamCall;
 import com.hedera.pbj.grpc.common.server.ServerStreamTransport;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
@@ -26,7 +28,7 @@ import java.util.concurrent.locks.LockSupport;
 
 /**
  * The Netty side of one gRPC or gRPC-Web server stream. Owned by the connection's {@link GrpcHttp2Handler} and driven
- * by a {@link GrpcServerCall} or a {@link GrpcWebCall}. A gRPC-Web stream writes its headers with CORS headers, its
+ * by a {@link GrpcServerCall} or a {@link GrpcWebServerCall}. A gRPC-Web stream writes its headers with CORS headers, its
  * messages in the negotiated transfer mode, and its status as a final trailer frame in the body, or as a
  * Trailers-Only response if it sent no message.
  *
@@ -75,7 +77,7 @@ final class NettyServerStream implements ServerStreamTransport {
     private volatile boolean trailersQueued;
 
     /** The call; set on the event loop before the call starts. */
-    private volatile StreamCall call;
+    private volatile ServerStreamCall call;
 
     /**
      * Create a stream.
@@ -123,7 +125,7 @@ final class NettyServerStream implements ServerStreamTransport {
     }
 
     /** Start the call. Called on the event loop. */
-    void start(@NonNull final StreamCall serverCall) {
+    void start(@NonNull final ServerStreamCall serverCall) {
         this.call = requireNonNull(serverCall);
         serverCall.start();
     }
@@ -140,7 +142,7 @@ final class NettyServerStream implements ServerStreamTransport {
      */
     void onClosed() {
         markClosed();
-        final StreamCall current = call;
+        final ServerStreamCall current = call;
         final Runnable notifyApp = current == null ? null : current.claimCancel(GrpcStatus.CANCELLED);
         if (notifyApp == null) {
             return;

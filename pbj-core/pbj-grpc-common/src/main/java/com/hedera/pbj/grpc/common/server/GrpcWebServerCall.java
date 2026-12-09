@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-package com.hedera.pbj.grpc.netty.internal;
+package com.hedera.pbj.grpc.common.server;
 
 import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.INFO;
@@ -7,23 +7,16 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
+import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics;
 import com.hedera.pbj.grpc.common.metrics.GrpcMetrics.RejectReason;
-import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
-import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
-import com.hedera.pbj.grpc.common.server.GrpcRequestOptions;
-import com.hedera.pbj.grpc.common.server.GrpcRouter;
-import com.hedera.pbj.grpc.common.server.GrpcServerHeaders;
-import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
-import com.hedera.pbj.grpc.common.server.SerializedRequestPipeline;
-import com.hedera.pbj.grpc.common.server.ServerStreamTransport;
 import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
 import com.hedera.pbj.grpc.common.web.GrpcWebLimits;
+import com.hedera.pbj.grpc.common.web.GrpcWebNegotiation;
 import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
-import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
@@ -35,18 +28,18 @@ import java.util.concurrent.Flow;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
- * The event-driven lifecycle of one gRPC-Web call, on HTTP/1.1 or HTTP/2. It has the shape of
- * {@link com.hedera.pbj.grpc.common.server.GrpcServerCall} and drives the same {@link ServerStreamTransport}, but
+ * The transport-neutral, event-driven lifecycle of one gRPC-Web call, on HTTP/1.1 or HTTP/2. It has the shape of
+ * {@link GrpcServerCall}, shares its application-side plumbing, and drives the same {@link ServerStreamTransport}, but
  * follows the gRPC-Web semantics of Helidon's {@code PbjGrpcWebService}:
  * <ul>
- *   <li>Calls are admitted through the listener's {@link GrpcWebLimits.Admission}; excess calls fail with
+ *   <li>Calls are admitted through a {@link GrpcWebLimits.Admission}; excess calls fail with
  *       {@code RESOURCE_EXHAUSTED}. A call keeps its admission until its last application callback has returned.
- *   <li>Unsupported content types ({@code 415}) and {@code accept} headers ({@code 406}), and client-streaming
- *       methods ({@code UNIMPLEMENTED}), are rejected before the service is opened.
+ *   <li>Unsupported content types ({@code 415}) and {@code accept} headers ({@code 406}), as negotiated by
+ *       {@link GrpcWebNegotiation}, and client-streaming methods ({@code UNIMPLEMENTED}), are rejected before the
+ *       service is opened.
  *   <li>The request body is decoded with {@link GrpcWebCodec.Decoder} (binary or base64 text) and must hold exactly
  *       one message. It is handed to the service only once the whole body has been validated.
  *   <li>The deadline is the client's {@code grpc-timeout}, or the configured default, clamped to the maximum. When
@@ -57,6 +50,10 @@ import java.util.concurrent.locks.ReentrantLock;
  *   <li>Metadata excludes transport headers, and cookies unless forwarding is enabled.
  * </ul>
  *
+ * <p>A failure of the application's request pipeline, including an {@link Error} other than a
+ * {@link VirtualMachineError}, ends the call with {@code INTERNAL} and is reported to the pipeline's
+ * {@code onError}, as Helidon does.
+ *
  * <p>Threading is as for {@code GrpcServerCall}: {@link #start()} and {@link #onData} run on the transport thread,
  * the deadline on the {@link DeadlineScheduler}'s, and application callbacks on
  * {@link ServerStreamTransport#callbackExecutor()}, which runs one at a time per call. The response pipeline may be
@@ -66,30 +63,26 @@ import java.util.concurrent.locks.ReentrantLock;
  * deadline stays armed: if the response is still being written when it passes, the stream is reset, so a client that
  * stops reading cannot hold the call past its lifetime.
  */
-final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
-    private static final System.Logger LOGGER = System.getLogger(GrpcWebCall.class.getName());
+public final class GrpcWebServerCall implements Pipeline<Bytes>, ServerStreamCall {
+    static {
+        GrpcCompressionRegistry.initialize();
+    }
+
+    private static final System.Logger LOGGER = System.getLogger(GrpcWebServerCall.class.getName());
 
     /** The protocol name reported to metrics. */
-    static final String TRANSPORT = "grpc-web";
+    public static final String TRANSPORT = "grpc-web";
 
     /** How long trailers may take to reach the client after the deadline before the stream is reset. */
     private static final long FINISH_GRACE_NANOS = TimeUnit.SECONDS.toNanos(1);
 
     private static final int HTTP_OK = 200;
 
-    /** Marks the subscription slot once the response subscription has been cancelled. */
-    private static final Flow.Subscription CANCELLED = new Flow.Subscription() {
-        @Override
-        public void request(final long n) {}
-
-        @Override
-        public void cancel() {}
-    };
-
     private final GrpcRouter.Route route;
     private final GrpcRequestHeaders headers;
-    private final GrpcWebFormat format;
-    private final GrpcWebContext web;
+    private final GrpcWebNegotiation format;
+    private final GrpcWebLimits limits;
+    private final GrpcWebLimits.Admission admission;
 
     @Nullable
     private final String authority;
@@ -133,19 +126,11 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
 
     private final AtomicBoolean admissionReleased = new AtomicBoolean();
 
-    /** The application's response subscription, or {@link #CANCELLED}. */
-    private final AtomicReference<Flow.Subscription> subscription = new AtomicReference<>();
+    /** The application's response subscription and request pipeline. */
+    private final CallPipelines pipelines;
 
-    /** Publishes {@link #requests} and defers request errors until {@link ServiceInterface#open} has returned. */
-    private final Object pipelineLock = new Object();
-
-    /** The application's request pipeline once open has returned. Written under {@link #pipelineLock}. */
-    @Nullable
-    private volatile Pipeline<? super Bytes> requests;
-
-    /** A request error raised before open returned. Guarded by {@link #pipelineLock}. */
-    @Nullable
-    private Throwable pendingRequestError;
+    /** Runs an application callback on the callback executor, recording its thread. */
+    private final Executor appExecutor;
 
     /** Guards {@link #appThread} and {@link #interrupted}. */
     private final Object appThreadLock = new Object();
@@ -166,8 +151,9 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
      *
      * @param route the route of the request, with the options for gRPC-Web calls
      * @param headers the request headers
-     * @param format how the call is answered
-     * @param web the listener's gRPC-Web state
+     * @param format the negotiated content types of the call
+     * @param limits the timeouts and metadata policy of gRPC-Web calls
+     * @param admission admits concurrent calls
      * @param authority the request authority, if any
      * @param remote the address of the client, if known
      * @param peerCerts the client's TLS certificate chain, if any
@@ -175,11 +161,12 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
      * @param scheduler the scheduler for the call deadline
      * @param metrics the metrics listener
      */
-    GrpcWebCall(
+    public GrpcWebServerCall(
             @NonNull final GrpcRouter.Route route,
             @NonNull final GrpcRequestHeaders headers,
-            @NonNull final GrpcWebFormat format,
-            @NonNull final GrpcWebContext web,
+            @NonNull final GrpcWebNegotiation format,
+            @NonNull final GrpcWebLimits limits,
+            @NonNull final GrpcWebLimits.Admission admission,
             @Nullable final String authority,
             @Nullable final SocketAddress remote,
             @NonNull final Optional<Certificate[]> peerCerts,
@@ -190,7 +177,8 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
         this.route = requireNonNull(route);
         this.headers = requireNonNull(headers);
         this.format = requireNonNull(format);
-        this.web = requireNonNull(web);
+        this.limits = requireNonNull(limits);
+        this.admission = requireNonNull(admission);
         this.authority = authority;
         this.remote = remote;
         this.peerCerts = requireNonNull(peerCerts);
@@ -200,6 +188,8 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
         this.executor = requireNonNull(transport.callbackExecutor());
         this.direct = executor == GrpcServiceOptions.DIRECT_EXECUTOR;
         this.maxMessageSizeBytes = route.options().maxMessageSizeBytesFor(route.methodName());
+        this.pipelines = new CallPipelines("gRPC-Web call " + path());
+        this.appExecutor = task -> executor.execute(() -> runApp(task));
     }
 
     /**
@@ -209,7 +199,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
     @Override
     public void start() {
         metrics.callStarted(TRANSPORT, route.serviceName(), route.methodName());
-        if (!web.admission().tryAcquire()) {
+        if (!admission.tryAcquire()) {
             complete(
                     GrpcStatus.RESOURCE_EXHAUSTED,
                     "Too many concurrent gRPC-Web calls",
@@ -237,14 +227,10 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
                     RejectReason.BAD_CONTENT_TYPE));
             return;
         }
-        final ServiceInterface.MethodType type = route.method().type();
-        if (type == ServiceInterface.MethodType.CLIENT_STREAMING
-                || type == ServiceInterface.MethodType.BIDI_STREAMING) {
-            end(complete(
-                    GrpcStatus.UNIMPLEMENTED,
-                    "gRPC-Web does not support client streaming method " + route.methodName(),
-                    HTTP_OK,
-                    RejectReason.BAD_REQUEST));
+        try {
+            GrpcWebNegotiation.checkMethodType(route.method());
+        } catch (final GrpcException e) {
+            end(complete(e.status(), e.getMessage(), HTTP_OK, RejectReason.BAD_REQUEST));
             return;
         }
         final GrpcCompression.Decompressor decompressor;
@@ -260,14 +246,14 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
             compressor = requireNonNull(GrpcCompression.getCompressor(encoding));
         }
         decoder = new GrpcWebCodec.Decoder(format.textRequest(), maxMessageSizeBytes, decompressor, this::onMessage);
-        final long timeoutNanos = web.limits().effectiveTimeoutNanos(headers.get(GrpcHeaderNames.GRPC_TIMEOUT));
+        final long timeoutNanos = limits.effectiveTimeoutNanos(headers.get(GrpcHeaderNames.GRPC_TIMEOUT));
         deadline = scheduler.schedule(
                 Math.max(0, timeoutNanos - (System.nanoTime() - receivedNanos)), this::deadlineExceeded);
         final GrpcRequestOptions requestOptions = new GrpcRequestOptions(
                 Optional.ofNullable(authority),
                 format.requestContentType(),
                 maxMessageSizeBytes,
-                GrpcWebLimits.filterMetadata(headers, web.limits().forwardCookies()),
+                GrpcWebLimits.filterMetadata(headers, limits.forwardCookies()),
                 remote,
                 peerCerts);
         executor.execute(() -> runApp(() -> open(requestOptions)));
@@ -289,16 +275,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
             end(complete(GrpcStatus.UNKNOWN, null, HTTP_OK, RejectReason.OPEN_FAILED));
             return;
         }
-        final SerializedRequestPipeline serialized = new SerializedRequestPipeline(app);
-        final Throwable pending;
-        synchronized (pipelineLock) {
-            requests = serialized;
-            pending = pendingRequestError;
-            pendingRequestError = null;
-        }
-        if (pending != null) {
-            deliverError(serialized, pending);
-        }
+        pipelines.publish(new SerializedRequestPipeline(app));
     }
 
     // -----------------------------------------------------------------------------------------------------------------
@@ -354,9 +331,12 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
                 GrpcDeframer.PREFIX_LENGTH + (int) payload.length());
     }
 
-    /** Hand the validated request message to the application, then end its request stream. */
+    /**
+     * Hand the validated request message to the application, then end its request stream. A failure, including an
+     * {@link Error}, ends the call; a {@link VirtualMachineError} is rethrown once the call has ended.
+     */
     private void deliverRequest(@NonNull final Bytes request) {
-        final Pipeline<? super Bytes> app = requests;
+        final Pipeline<? super Bytes> app = pipelines.requests();
         if (app == null || completed.get()) {
             return;
         }
@@ -365,7 +345,10 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
             if (!completed.get()) {
                 app.clientEndStreamReceived();
             }
-        } catch (final RuntimeException e) {
+        } catch (final VirtualMachineError e) {
+            failRequest(e);
+            throw e;
+        } catch (final RuntimeException | Error e) {
             failRequest(e);
         }
     }
@@ -390,10 +373,19 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
                 TRANSPORT, route.serviceName(), route.methodName(), status, System.nanoTime() - receivedNanos);
         interruptApp();
         return () -> {
-            cancelSubscription();
+            pipelines.cancelSubscription();
             notifyRequests(new GrpcException(status));
             end(true);
         };
+    }
+
+    /**
+     * Whether the call has reached its terminal state.
+     *
+     * @return true once its status was sent or it was cancelled
+     */
+    public boolean isCompleted() {
+        return completed.get();
     }
 
     private void deadlineExceeded() {
@@ -404,7 +396,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
         }
         metrics.deadlineExceeded(TRANSPORT, route.serviceName(), route.methodName());
         interruptApp();
-        cancelSubscription();
+        pipelines.cancelSubscription();
         notifyRequests(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED));
         end(true);
         // A client that does not read may never receive the trailers; give up on them after a grace period.
@@ -423,13 +415,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
 
     @Override
     public void onSubscribe(@NonNull final Flow.Subscription responseSubscription) {
-        requireNonNull(responseSubscription);
-        if (!subscription.compareAndSet(null, responseSubscription)) {
-            // Already cancelled, or a second subscription.
-            responseSubscription.cancel();
-            return;
-        }
-        responseSubscription.request(Long.MAX_VALUE);
+        pipelines.subscribe(responseSubscription);
     }
 
     @Override
@@ -520,7 +506,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
     }
 
     /** The request or the request pipeline failed: end the response and tell the request pipeline. */
-    private void failRequest(@NonNull final RuntimeException e) {
+    private void failRequest(@NonNull final Throwable e) {
         final boolean won;
         if (e instanceof final GrpcException grpcException) {
             won = complete(grpcException.status(), grpcException.getMessage(), HTTP_OK, null);
@@ -546,7 +532,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
         }
         final Runnable release = () -> {
             if (admissionReleased.compareAndSet(false, true)) {
-                web.admission().release();
+                admission.release();
             }
         };
         if (direct) {
@@ -558,36 +544,7 @@ final class GrpcWebCall implements Pipeline<Bytes>, StreamCall {
 
     /** Deliver an error to the request pipeline, or hold it until open has returned the pipeline. */
     private void notifyRequests(@NonNull final Throwable error) {
-        final Pipeline<? super Bytes> app;
-        synchronized (pipelineLock) {
-            app = requests;
-            if (app == null) {
-                if (pendingRequestError == null) {
-                    pendingRequestError = error;
-                }
-                return;
-            }
-        }
-        executor.execute(() -> runApp(() -> deliverError(app, error)));
-    }
-
-    private void deliverError(@NonNull final Pipeline<? super Bytes> app, @NonNull final Throwable error) {
-        try {
-            app.onError(error);
-        } catch (final RuntimeException e) {
-            LOGGER.log(DEBUG, "Service failed to handle an error for gRPC-Web call " + path(), e);
-        }
-    }
-
-    private void cancelSubscription() {
-        final Flow.Subscription previous = subscription.getAndSet(CANCELLED);
-        if (previous != null && previous != CANCELLED) {
-            try {
-                previous.cancel();
-            } catch (final RuntimeException e) {
-                LOGGER.log(DEBUG, "Response subscription failed to cancel for gRPC-Web call " + path(), e);
-            }
-        }
+        pipelines.notifyError(error, appExecutor);
     }
 
     /**

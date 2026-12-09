@@ -6,6 +6,8 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.grpc.common.GrpcHeaderNames;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.common.server.GrpcWebServerCall;
+import com.hedera.pbj.grpc.common.server.ServerStreamCall;
 import com.hedera.pbj.grpc.common.server.ServerStreamTransport;
 import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
@@ -37,7 +39,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 
 /**
- * The HTTP/1.1 side of one gRPC-Web call, driven by a {@link GrpcWebCall}. The response is chunked: headers, one chunk
+ * The HTTP/1.1 side of one gRPC-Web call, driven by a {@link GrpcWebServerCall}. The response is chunked: headers, one chunk
  * per message, and the trailer frame in the last chunk; a call that sends no message is answered with a Trailers-Only
  * response. The connection is closed after the response if the request body had not ended (it cannot be skipped) or
  * the client did not ask to keep it open.
@@ -86,7 +88,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
     private volatile boolean trailersQueued;
 
     /** The call; set on the event loop before it starts. */
-    private volatile StreamCall call;
+    private volatile ServerStreamCall call;
 
     /** Whether the request body has ended. Event loop only. */
     private boolean bodyEnded;
@@ -131,7 +133,7 @@ final class GrpcWebHttp1Stream implements ServerStreamTransport {
     }
 
     /** Start the call. Event loop only. */
-    void start(@NonNull final StreamCall streamCall) {
+    void start(@NonNull final ServerStreamCall streamCall) {
         this.call = requireNonNull(streamCall);
         streamCall.start();
     }

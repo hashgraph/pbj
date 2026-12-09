@@ -4,6 +4,7 @@ package com.hedera.pbj.grpc.common.web;
 import static java.util.Objects.requireNonNull;
 
 import edu.umd.cs.findbugs.annotations.NonNull;
+import edu.umd.cs.findbugs.annotations.Nullable;
 import java.net.URI;
 import java.util.Collection;
 import java.util.LinkedHashSet;
@@ -29,6 +30,12 @@ public final class GrpcWebCors {
     private static final String EXPOSED_HEADERS = "grpc-status, grpc-message";
 
     private static final String ALLOWED_METHODS = "POST, OPTIONS";
+
+    /** The HTTP status of a preflight request from an allowed origin. */
+    public static final int PREFLIGHT_ALLOWED = 204;
+
+    /** The HTTP status of a preflight request without an allowed origin. */
+    public static final int PREFLIGHT_FORBIDDEN = 403;
 
     /** How long browsers may cache a preflight response, in seconds. */
     private static final String PREFLIGHT_MAX_AGE = "86400";
@@ -147,5 +154,42 @@ public final class GrpcWebCors {
         out.accept("access-control-allow-methods", ALLOWED_METHODS);
         out.accept("access-control-allow-headers", allowedHeaders);
         out.accept("access-control-max-age", PREFLIGHT_MAX_AGE);
+    }
+
+    /**
+     * Produce the CORS headers of a gRPC-Web call's response: {@code vary: Origin} when the policy depends on the
+     * origin, then the response headers if the origin is allowed.
+     *
+     * @param origin the request {@code origin}, or null if absent
+     * @param out receives each lower-case header name and value
+     */
+    public void callHeaders(@Nullable final String origin, @NonNull final BiConsumer<String, String> out) {
+        varyHeader(out);
+        if (origin != null && isAllowed(origin)) {
+            responseHeaders(origin, out);
+        }
+    }
+
+    /**
+     * Answer a CORS preflight request: {@link #PREFLIGHT_ALLOWED} with the preflight headers for an allowed origin,
+     * otherwise {@link #PREFLIGHT_FORBIDDEN}. Both carry {@code vary: Origin} when the policy depends on the origin.
+     *
+     * @param origin the request {@code origin}, or null if absent
+     * @param out receives each lower-case header name and value
+     * @return the HTTP status of the response
+     */
+    public int preflight(@Nullable final String origin, @NonNull final BiConsumer<String, String> out) {
+        varyHeader(out);
+        if (origin == null || !isAllowed(origin)) {
+            return PREFLIGHT_FORBIDDEN;
+        }
+        preflightHeaders(origin, out);
+        return PREFLIGHT_ALLOWED;
+    }
+
+    private void varyHeader(@NonNull final BiConsumer<String, String> out) {
+        if (varyOrigin()) {
+            out.accept("vary", "Origin");
+        }
     }
 }

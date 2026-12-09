@@ -30,7 +30,6 @@ import java.util.concurrent.Executor;
 import java.util.concurrent.Flow;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
 
 /**
@@ -55,7 +54,7 @@ import java.util.concurrent.locks.ReentrantLock;
  * <p>Exactly one terminal outcome wins: trailers from completion, an error or the deadline, or a cancellation by the
  * transport (which sends nothing). Response messages after that are ignored.
  */
-public final class GrpcServerCall implements Pipeline<Bytes> {
+public final class GrpcServerCall implements Pipeline<Bytes>, ServerStreamCall {
     static {
         GrpcCompressionRegistry.initialize();
     }
@@ -64,15 +63,6 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
     private static final int HTTP_OK = 200;
     private static final int HTTP_UNSUPPORTED_MEDIA_TYPE = 415;
-
-    /** Marks the subscription slot once the response subscription has been cancelled. */
-    private static final Flow.Subscription CANCELLED = new Flow.Subscription() {
-        @Override
-        public void request(final long n) {}
-
-        @Override
-        public void cancel() {}
-    };
 
     private final GrpcRouter.Route route;
     private final GrpcRequestHeaders headers;
@@ -111,19 +101,8 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
     @Nullable
     private volatile DeadlineScheduler.Cancellable deadline;
 
-    /** The application's response subscription, or {@link #CANCELLED}. */
-    private final AtomicReference<Flow.Subscription> subscription = new AtomicReference<>();
-
-    /** Publishes {@link #requests} and defers request errors until {@link ServiceInterface#open} has returned. */
-    private final Object pipelineLock = new Object();
-
-    /** The application's request pipeline once open has returned. Written under {@link #pipelineLock}. */
-    @Nullable
-    private volatile Pipeline<? super Bytes> requests;
-
-    /** A request error raised before open returned. Guarded by {@link #pipelineLock}. */
-    @Nullable
-    private Throwable pendingRequestError;
+    /** The application's response subscription and request pipeline. */
+    private final CallPipelines pipelines;
 
     // Accessed only by the transport thread.
     private GrpcDeframer deframer;
@@ -176,12 +155,14 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
         this.singleRequest =
                 type == ServiceInterface.MethodType.UNARY || type == ServiceInterface.MethodType.SERVER_STREAMING;
         this.maxMessageSizeBytes = route.options().maxMessageSizeBytesFor(route.methodName());
+        this.pipelines = new CallPipelines("gRPC call " + path());
     }
 
     /**
      * Validate the request headers, send the response headers, schedule the deadline and open the call on the
      * service. An invalid request is answered with Trailers-Only.
      */
+    @Override
     public void start() {
         metrics.callStarted(transportName, route.serviceName(), route.methodName());
         try {
@@ -260,16 +241,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
             complete(GrpcStatus.UNKNOWN, null, HTTP_OK, RejectReason.OPEN_FAILED);
             return;
         }
-        final SerializedRequestPipeline serialized = new SerializedRequestPipeline(app);
-        final Throwable pending;
-        synchronized (pipelineLock) {
-            requests = serialized;
-            pending = pendingRequestError;
-            pendingRequestError = null;
-        }
-        if (pending != null) {
-            deliverError(serialized, pending);
-        }
+        pipelines.publish(new SerializedRequestPipeline(app));
     }
 
     private void scheduleDeadline() {
@@ -297,7 +269,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
             return;
         }
         metrics.deadlineExceeded(transportName, route.serviceName(), route.methodName());
-        cancelSubscription();
+        pipelines.cancelSubscription();
         if (!halfClosed) {
             notifyRequests(new GrpcException(GrpcStatus.DEADLINE_EXCEEDED));
         }
@@ -312,6 +284,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
      * @param data the bytes; all available bytes are consumed unless the call fails part way
      * @param endOfStream whether the client has finished sending
      */
+    @Override
     public void onData(@NonNull final GrpcDeframer.Input data, final boolean endOfStream) {
         if (completed.get() || deframer == null) {
             // Return credit for ignored data, and for any partial message left when the call completed.
@@ -384,7 +357,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
     private void deliverMessage(@NonNull final Bytes message, final int wireBytes) {
         try {
-            final Pipeline<? super Bytes> app = requests;
+            final Pipeline<? super Bytes> app = pipelines.requests();
             if (app != null && !completed.get()) {
                 app.onNext(message);
             }
@@ -397,7 +370,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
     private void deliverEndOfStream() {
         try {
-            final Pipeline<? super Bytes> app = requests;
+            final Pipeline<? super Bytes> app = pipelines.requests();
             if (app != null) {
                 app.clientEndStreamReceived();
             }
@@ -434,6 +407,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
      * @return the application notification to run once, or null if the call had already ended
      */
     @Nullable
+    @Override
     public Runnable claimCancel(@NonNull final GrpcStatus status) {
         requireNonNull(status);
         if (!completed.compareAndSet(false, true)) {
@@ -445,7 +419,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
                 transportName, route.serviceName(), route.methodName(), status, System.nanoTime() - receivedNanos);
         final boolean requestOpen = !halfClosed;
         return () -> {
-            cancelSubscription();
+            pipelines.cancelSubscription();
             if (requestOpen) {
                 notifyRequests(new GrpcException(status));
             }
@@ -466,13 +440,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
     @Override
     public void onSubscribe(@NonNull final Flow.Subscription responseSubscription) {
-        requireNonNull(responseSubscription);
-        if (!subscription.compareAndSet(null, responseSubscription)) {
-            // Already cancelled, or a second subscription.
-            responseSubscription.cancel();
-            return;
-        }
-        responseSubscription.request(Long.MAX_VALUE);
+        pipelines.subscribe(responseSubscription);
     }
 
     @Override
@@ -567,36 +535,7 @@ public final class GrpcServerCall implements Pipeline<Bytes> {
 
     /** Deliver an error to the request pipeline, or hold it until open has returned the pipeline. */
     private void notifyRequests(@NonNull final Throwable error) {
-        final Pipeline<? super Bytes> app;
-        synchronized (pipelineLock) {
-            app = requests;
-            if (app == null) {
-                if (pendingRequestError == null) {
-                    pendingRequestError = error;
-                }
-                return;
-            }
-        }
-        executor.execute(() -> deliverError(app, error));
-    }
-
-    private void deliverError(@NonNull final Pipeline<? super Bytes> app, @NonNull final Throwable error) {
-        try {
-            app.onError(error);
-        } catch (final RuntimeException e) {
-            LOGGER.log(DEBUG, "Service failed to handle an error for gRPC call " + path(), e);
-        }
-    }
-
-    private void cancelSubscription() {
-        final Flow.Subscription previous = subscription.getAndSet(CANCELLED);
-        if (previous != null && previous != CANCELLED) {
-            try {
-                previous.cancel();
-            } catch (final RuntimeException e) {
-                LOGGER.log(DEBUG, "Response subscription failed to cancel for gRPC call " + path(), e);
-            }
-        }
+        pipelines.notifyError(error, executor);
     }
 
     @NonNull

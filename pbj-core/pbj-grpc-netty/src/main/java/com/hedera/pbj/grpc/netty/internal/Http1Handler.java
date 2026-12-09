@@ -5,14 +5,12 @@ import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.WARNING;
 import static java.util.Objects.requireNonNull;
 
-import com.hedera.pbj.grpc.common.GrpcHeaderNames;
 import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
-import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
+import com.hedera.pbj.grpc.common.server.GrpcWebServerCall;
 import com.hedera.pbj.grpc.netty.HttpRouteRequest;
 import com.hedera.pbj.grpc.netty.HttpRouteResponse;
-import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import io.netty.buffer.ByteBufUtil;
@@ -36,7 +34,6 @@ import io.netty.handler.codec.http.HttpUtil;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.LastHttpContent;
 import io.netty.util.ReferenceCountUtil;
-import io.netty.util.concurrent.ScheduledFuture;
 import java.security.cert.Certificate;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -44,12 +41,11 @@ import java.util.List;
 import java.util.Queue;
 import java.util.concurrent.Executor;
 import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
 
 /**
  * Serves HTTP/1.1 requests on one connection. Each request is classified ({@link RequestClassifier}): plain HTTP
  * routes run on the listener's route executor; native gRPC, which needs HTTP/2, is answered {@code 505}; gRPC-Web
- * calls go to a {@link GrpcWebCall} over a {@link GrpcWebHttp1Stream}, and gRPC-Web CORS preflights are answered at
+ * calls go to a {@link GrpcWebServerCall} over a {@link GrpcWebHttp1Stream}, and gRPC-Web CORS preflights are answered at
  * once.
  *
  * <p>Requests are aggregated into {@link FullHttpRequest}s, except gRPC-Web calls, whose body is streamed to the call
@@ -82,6 +78,10 @@ final class Http1Handler extends ChannelInboundHandlerAdapter implements GrpcWeb
     /** The gRPC-Web request whose body is arriving, or null. */
     @Nullable
     private WebBody receiving;
+
+    /** Schedules gRPC-Web call deadlines on the connection's event loop; created with the first call. */
+    @Nullable
+    private DeadlineScheduler deadlines;
 
     /** The stream of the gRPC-Web call being answered, or null. */
     @Nullable
@@ -293,7 +293,7 @@ final class Http1Handler extends ChannelInboundHandlerAdapter implements GrpcWeb
             @NonNull final HttpRouteRequest route) {
         final GrpcWebContext web = requireNonNull(listener.grpcWeb());
         final List<String> headers = new ArrayList<>();
-        final int status = GrpcWebFormat.preflight(web.cors(), route.headers().get(ORIGIN), (name, value) -> {
+        final int status = web.cors().preflight(route.headers().get(ORIGIN), (name, value) -> {
             headers.add(name);
             headers.add(value);
         });
@@ -308,26 +308,9 @@ final class Http1Handler extends ChannelInboundHandlerAdapter implements GrpcWeb
         final GrpcWebContext web = requireNonNull(listener.grpcWeb());
         final WebBody body = requireNonNull(request.web());
         final GrpcWebFormat format = GrpcWebFormat.negotiate(web.cors(), route.headers());
-        final GrpcRouter.Route nativeRoute = listener.router().lookup(route.path());
-        if (nativeRoute == null) {
-            final List<String> headers = new ArrayList<>();
-            headers.add(GrpcHeaderNames.GRPC_STATUS);
-            headers.add(Integer.toString(GrpcStatus.UNIMPLEMENTED.ordinal()));
-            headers.add(GrpcHeaderNames.GRPC_MESSAGE);
-            headers.add(GrpcWebCodec.percentEncode("Method not found: " + route.path()));
-            format.forEachCorsHeader((name, value) -> {
-                headers.add(name);
-                headers.add(value);
-            });
-            // The rest of an unread request body cannot be skipped, so the connection must close.
-            respond(ctx, request, 200, format.contentType(), new byte[0], !body.ended, headers);
-            return;
-        }
-        if (body.expectContinue) {
-            ctx.writeAndFlush(new DefaultFullHttpResponse(
-                    HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.EMPTY_BUFFER));
-        }
-        final GrpcRouter.Route callRoute = web.webRoute(nativeRoute);
+        // The classifier sends only requests for a gRPC method here, so the route exists.
+        final GrpcRouter.Route callRoute =
+                web.webRoute(requireNonNull(listener.router().lookup(route.path())));
         final Executor executor = listener.executorFor(callRoute);
         final GrpcWebHttp1Stream stream = new GrpcWebHttp1Stream(
                 ctx,
@@ -336,19 +319,19 @@ final class Http1Handler extends ChannelInboundHandlerAdapter implements GrpcWeb
                 executor == GrpcServiceOptions.DIRECT_EXECUTOR
                         ? executor
                         : new SerialExecutor(executor, ctx.executor(), () -> listener.metrics()
-                                .executorSaturated(GrpcWebCall.TRANSPORT)),
+                                .executorSaturated(GrpcWebServerCall.TRANSPORT)),
                 listener.listener().connection().maxPendingOutboundBytesPerStream(),
                 listener.listener().connection().writeTimeout().toNanos(),
                 this);
-        final DeadlineScheduler deadlines = (delayNanos, task) -> {
-            final ScheduledFuture<?> future = ctx.executor().schedule(task, delayNanos, TimeUnit.NANOSECONDS);
-            return () -> future.cancel(false);
-        };
-        final GrpcWebCall call = new GrpcWebCall(
+        if (deadlines == null) {
+            deadlines = GrpcHttp2Handler.deadlineScheduler(ctx.executor());
+        }
+        final GrpcWebServerCall call = new GrpcWebServerCall(
                 callRoute,
                 route.headers(),
-                format,
-                web,
+                format.negotiation(),
+                web.limits(),
+                web.admission(),
                 route.headers().get("host"),
                 ctx.channel().remoteAddress(),
                 GrpcHttp2Handler.peerCertificates(ctx).map(Certificate[]::clone),
@@ -359,6 +342,15 @@ final class Http1Handler extends ChannelInboundHandlerAdapter implements GrpcWeb
         body.stream = stream;
         try {
             stream.start(call);
+            if (!body.ended) {
+                if (body.expectContinue && !call.isCompleted()) {
+                    // Invite the body only once the call has been admitted and its request accepted.
+                    ctx.writeAndFlush(new DefaultFullHttpResponse(
+                            HttpVersion.HTTP_1_1, HttpResponseStatus.CONTINUE, Unpooled.EMPTY_BUFFER));
+                }
+                // Reading stopped when this request was queued behind another; the rest of its body must be read.
+                ctx.channel().config().setAutoRead(true);
+            }
             for (final byte[] chunk : body.early) {
                 stream.onBody(Unpooled.wrappedBuffer(chunk), false);
             }

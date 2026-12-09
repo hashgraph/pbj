@@ -28,7 +28,8 @@ final class RequestClassifier {
      * Classify a request. With gRPC-Web enabled:
      * <ol>
      *   <li>{@code OPTIONS} of a gRPC method path: gRPC-Web, which answers the CORS preflight;
-     *   <li>{@code POST} with a {@code content-type} starting with {@code application/grpc-web}: gRPC-Web;
+     *   <li>{@code POST} with a {@code content-type} starting with {@code application/grpc-web}: gRPC-Web for a gRPC
+     *       method path, otherwise an HTTP route, so a call to an unknown method is answered as Helidon does;
      *   <li>on HTTP/1.1, {@code POST} of a gRPC method path with a content type not starting with
      *       {@code application/grpc}: gRPC-Web, which answers {@code 415}.
      * </ol>
@@ -65,7 +66,9 @@ final class RequestClassifier {
                     : Kind.HTTP_ROUTE;
         }
         if (grpcWeb && startsWith(contentType, APPLICATION_GRPC_WEB)) {
-            return Kind.GRPC_WEB;
+            // As on Helidon, where gRPC-Web is served by HTTP routing: a call to no gRPC method is a plain request,
+            // normally answered 404.
+            return isGrpcPath(path, grpcRoutes) ? Kind.GRPC_WEB : Kind.HTTP_ROUTE;
         }
         if (startsWith(contentType, APPLICATION_GRPC)) {
             return Kind.GRPC;

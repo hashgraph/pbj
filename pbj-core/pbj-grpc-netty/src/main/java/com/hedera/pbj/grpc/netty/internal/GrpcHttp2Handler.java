@@ -10,6 +10,7 @@ import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
 import com.hedera.pbj.grpc.common.server.GrpcRouter;
 import com.hedera.pbj.grpc.common.server.GrpcServerCall;
 import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
+import com.hedera.pbj.grpc.common.server.GrpcWebServerCall;
 import com.hedera.pbj.grpc.netty.ConnectionSettings;
 import com.hedera.pbj.grpc.netty.HttpRouteRequest;
 import com.hedera.pbj.grpc.netty.HttpRouteResponse;
@@ -60,7 +61,7 @@ import javax.net.ssl.SSLPeerUnverifiedException;
  * Serves native gRPC, gRPC-Web and plain HTTP routes on one HTTP/2 connection. Each request stream is classified
  * ({@link RequestClassifier}). A gRPC request goes to a {@link GrpcServerCall} backed by a {@link NettyServerStream},
  * which gets request data and cancellation, and writes its responses; a gRPC-Web request likewise goes to a
- * {@link GrpcWebCall}, and a gRPC-Web CORS preflight is answered at once. A plain HTTP request is answered by its route
+ * {@link GrpcWebServerCall}, and a gRPC-Web CORS preflight is answered at once. A plain HTTP request is answered by its route
  * ({@link HttpRouteTable}) once its body has ended; the body is only counted, and one over the listener's
  * {@code maxMessageSizeBytes} is answered {@code 413}.
  *
@@ -165,7 +166,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         this.writeTimeoutNanos = connectionSettings.writeTimeout().toNanos();
         final GrpcMetrics metrics = context.metrics();
         this.onSaturated = () -> metrics.executorSaturated(TRANSPORT);
-        this.onWebSaturated = () -> metrics.executorSaturated(GrpcWebCall.TRANSPORT);
+        this.onWebSaturated = () -> metrics.executorSaturated(GrpcWebServerCall.TRANSPORT);
         connection().addListener(new Http2ConnectionAdapter() {
             @Override
             public void onStreamClosed(final Http2Stream stream) {
@@ -200,10 +201,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         this.eventLoop = context.executor();
         this.remoteAddress = context.channel().remoteAddress();
         this.peerCertificates = peerCertificates(context);
-        this.deadlines = (delayNanos, task) -> {
-            final ScheduledFuture<?> future = eventLoop.schedule(task, delayNanos, TimeUnit.NANOSECONDS);
-            return () -> future.cancel(false);
-        };
+        this.deadlines = deadlineScheduler(eventLoop);
         super.handlerAdded(context);
         // The connection window starts at the HTTP/2 default; raise it to the configured size.
         final int increment = connectionWindowSize - Http2CodecUtil.DEFAULT_WINDOW_SIZE;
@@ -213,6 +211,21 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         }
         flush(context);
         startConnectionManagement();
+    }
+
+    /**
+     * Create a scheduler for call deadlines that runs them on an event loop.
+     *
+     * @param eventLoop the connection's event loop
+     * @return the scheduler
+     */
+    @NonNull
+    static DeadlineScheduler deadlineScheduler(@NonNull final EventExecutor eventLoop) {
+        requireNonNull(eventLoop);
+        return (delayNanos, task) -> {
+            final ScheduledFuture<?> future = eventLoop.schedule(task, delayNanos, TimeUnit.NANOSECONDS);
+            return () -> future.cancel(false);
+        };
     }
 
     /**
@@ -396,23 +409,16 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
         final NettyHeaders requestHeaders = new NettyHeaders(headers);
         if (!NettyHeaders.POST.contentEquals(headers.method())) {
             final Http2Headers response = new DefaultHttp2Headers(false, 8);
-            final int status = GrpcWebFormat.preflight(web.cors(), requestHeaders.get(ORIGIN), response::add);
+            final int status = web.cors().preflight(requestHeaders.get(ORIGIN), response::add);
             response.status(AsciiString.of(Integer.toString(status)));
             writeHeaders(streamId, response, true);
             return;
         }
         final GrpcWebFormat format = GrpcWebFormat.negotiate(web.cors(), requestHeaders);
-        final CharSequence path = headers.path();
-        final GrpcRouter.Route nativeRoute =
-                path == null ? null : listener.router().lookup(path);
-        if (nativeRoute == null) {
-            writeHeaders(
-                    streamId,
-                    format.http2TrailersOnly(GrpcStatus.UNIMPLEMENTED, "Method not found: " + path, 200),
-                    true);
-            return;
-        }
-        final GrpcRouter.Route route = web.webRoute(nativeRoute);
+        // The classifier sends only requests for a gRPC method here, so the route exists.
+        final CharSequence path = requireNonNull(headers.path());
+        final GrpcRouter.Route route =
+                web.webRoute(requireNonNull(listener.router().lookup(path)));
         try {
             final Executor executor = listener.executorFor(route);
             final NettyServerStream serverStream = new NettyServerStream(
@@ -425,11 +431,12 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                     writeTimeoutNanos,
                     format);
             final CharSequence authority = headers.authority();
-            final GrpcWebCall call = new GrpcWebCall(
+            final GrpcWebServerCall call = new GrpcWebServerCall(
                     route,
                     requestHeaders,
-                    format,
-                    web,
+                    format.negotiation(),
+                    web.limits(),
+                    web.admission(),
                     authority == null ? null : authority.toString(),
                     remoteAddress,
                     peerCertificates.map(Certificate[]::clone),
@@ -478,7 +485,7 @@ final class GrpcHttp2Handler extends Http2ConnectionHandler
                     deadlines,
                     listener.metrics());
             stream.setProperty(streamKey, serverStream);
-            serverStream.start(StreamCall.of(call));
+            serverStream.start(call);
             if (endOfStream) {
                 serverStream.onData(input.reset(Unpooled.EMPTY_BUFFER), true);
             }

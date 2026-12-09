@@ -23,6 +23,8 @@ import io.netty.handler.codec.http2.DefaultHttp2Headers;
 import io.netty.handler.codec.http2.Http2Error;
 import io.netty.handler.codec.http2.Http2Headers;
 import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.InetAddress;
@@ -625,18 +627,20 @@ class NettyGrpcWebTest {
 
         @ParameterizedTest
         @EnumSource(Transport.class)
-        void unknownMethodIsUnimplemented(final Transport transport) throws Exception {
+        void unknownMethodIsNotFoundAsOnHelidon(final Transport transport) throws Exception {
+            // Helidon serves gRPC-Web through its HTTP routing, which answers an unknown path 404.
             final WebResponse response = post(
                     greeter(new GreeterServiceImpl()),
                     transport,
                     "/greeter.Greeter/noSuchMethod",
                     GRPC_WEB_PROTO,
                     frame(REQUEST),
-                    Map.of());
+                    Map.of("origin", ALLOWED_ORIGIN));
 
-            assertThat(response.status()).isEqualTo(200);
-            assertThat(response.header("content-type")).isEqualTo(GRPC_WEB_PROTO);
-            assertThat(response.header("grpc-status")).isEqualTo("" + GrpcStatus.UNIMPLEMENTED.ordinal());
+            assertThat(response.status()).isEqualTo(404);
+            assertThat(response.header("content-type")).startsWith("text/plain");
+            assertThat(response.header("grpc-status")).isNull();
+            assertThat(response.header("access-control-allow-origin")).isNull();
         }
 
         @Test
@@ -911,6 +915,129 @@ class NettyGrpcWebTest {
     }
 
     // -----------------------------------------------------------------------------------------------------------------
+    // HTTP/1.1 request bodies that arrive after the call starts
+
+    /** Read from a socket until the text read so far contains {@code expected}. */
+    private static String readUntil(final InputStream in, final String expected) throws IOException {
+        final StringBuilder read = new StringBuilder();
+        final byte[] buffer = new byte[1024];
+        while (!read.toString().contains(expected)) {
+            final int count = in.read(buffer);
+            if (count < 0) {
+                break;
+            }
+            read.append(new String(buffer, 0, count, StandardCharsets.ISO_8859_1));
+        }
+        return read.toString();
+    }
+
+    @Nested
+    class Http1Bodies {
+        private static final String LIVEZ = "GET /healthz/livez HTTP/1.1\r\nHost: localhost\r\n\r\n";
+
+        private PbjNettyServer server() {
+            return start(
+                    echoService(),
+                    web -> web.defaultTimeout(Duration.ofSeconds(30)),
+                    listener -> listener.httpRoute("/healthz/livez", _ -> HttpRouteResponse.ok("OK")));
+        }
+
+        private static String webHead(final String contentType, final String extraHeaders) {
+            return "POST " + TEST_PATH + " HTTP/1.1\r\nHost: localhost\r\nContent-Type: " + contentType
+                    + "\r\nContent-Length: " + EMPTY_MESSAGE.length + "\r\nConnection: close\r\n" + extraHeaders
+                    + "\r\n";
+        }
+
+        @Test
+        void queuedCallReadsABodySentAfterTheRequestAheadIsAnswered() throws Exception {
+            final PbjNettyServer server = server();
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port(server))) {
+                socket.setSoTimeout(5_000);
+                final OutputStream out = socket.getOutputStream();
+                // The call's head is read while the route request ahead of it is answered, so it is queued.
+                out.write((LIVEZ + webHead(GRPC_WEB_PROTO, "")).getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                final InputStream in = socket.getInputStream();
+                final String first = readUntil(in, "OK");
+                assertThat(first).startsWith("HTTP/1.1 200");
+                // Only now send the call's body, in a separate write.
+                out.write(EMPTY_MESSAGE);
+                out.flush();
+                final String rest = first + new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertThat(rest.split("HTTP/1.1 200", -1)).hasSize(3);
+                assertThat(rest).contains("grpc-status: 0");
+            }
+        }
+
+        @Test
+        void queuedCallWithExpectContinueIsInvitedToSendItsBody() throws Exception {
+            final PbjNettyServer server = server();
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port(server))) {
+                socket.setSoTimeout(5_000);
+                final OutputStream out = socket.getOutputStream();
+                out.write((LIVEZ + webHead(GRPC_WEB_PROTO, "Expect: 100-continue\r\n"))
+                        .getBytes(StandardCharsets.US_ASCII));
+                out.flush();
+                final InputStream in = socket.getInputStream();
+                final String head = readUntil(in, "HTTP/1.1 100 Continue\r\n\r\n");
+                assertThat(head).startsWith("HTTP/1.1 200").contains("HTTP/1.1 100 Continue");
+                out.write(EMPTY_MESSAGE);
+                out.flush();
+                final String rest = new String(in.readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertThat(rest).startsWith("HTTP/1.1 200").contains("grpc-status: 0");
+            }
+        }
+
+        @Test
+        void rejectedCallIsNotInvitedToSendItsBody() throws Exception {
+            final PbjNettyServer server = server();
+            try (Socket socket = new Socket(InetAddress.getLoopbackAddress(), port(server))) {
+                socket.setSoTimeout(5_000);
+                socket.getOutputStream()
+                        .write(webHead("application/grpc-web+xml", "Expect: 100-continue\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().flush();
+                final String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertThat(response).startsWith("HTTP/1.1 415").doesNotContain("100 Continue");
+            }
+        }
+
+        @Test
+        void callOverAdmissionIsNotInvitedToSendItsBody() throws Exception {
+            final CountDownLatch release = new CountDownLatch(1);
+            final TestService service = new TestService(ServiceInterface.MethodType.UNARY, (bytes, replies) -> {
+                try {
+                    release.await(5, TimeUnit.SECONDS);
+                } catch (final InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                replies.onNext(bytes);
+                replies.onComplete();
+            });
+            final PbjNettyServer server = start(service, web -> web.maxConcurrentCalls(1));
+            try (Socket holder = new Socket(InetAddress.getLoopbackAddress(), port(server));
+                    Socket socket = new Socket(InetAddress.getLoopbackAddress(), port(server))) {
+                holder.getOutputStream().write(webHead(GRPC_WEB_PROTO, "").getBytes(StandardCharsets.US_ASCII));
+                holder.getOutputStream().write(EMPTY_MESSAGE);
+                holder.getOutputStream().flush();
+                Await.until(Duration.ofSeconds(5), () -> service.calls.get() == 1);
+                socket.setSoTimeout(5_000);
+                socket.getOutputStream()
+                        .write(webHead(GRPC_WEB_PROTO, "Expect: 100-continue\r\n")
+                                .getBytes(StandardCharsets.US_ASCII));
+                socket.getOutputStream().flush();
+                final String response = new String(socket.getInputStream().readAllBytes(), StandardCharsets.ISO_8859_1);
+                assertThat(response)
+                        .startsWith("HTTP/1.1 200")
+                        .doesNotContain("100 Continue")
+                        .contains("grpc-status: " + GrpcStatus.RESOURCE_EXHAUSTED.ordinal());
+            } finally {
+                release.countDown();
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------------------------------------
     // PbjGrpcWebServiceHardeningTest
 
     /** A one-method service whose request pipeline hands each message to a handler. */
@@ -1058,6 +1185,26 @@ class NettyGrpcWebTest {
                             .grpcStatus())
                     .isZero();
             assertThat(service.calls).hasValue(1);
+        }
+
+        @ParameterizedTest
+        @EnumSource(Transport.class)
+        void errorThrownByTheRequestPipelineEndsTheCallAtOnce(final Transport transport) throws Exception {
+            final TestService service = new TestService(ServiceInterface.MethodType.UNARY, (_, _) -> {
+                throw new AssertionError("request handler failed");
+            });
+            final AtomicReference<Throwable> reported = new AtomicReference<>();
+            service.onError = reported::set;
+            final PbjNettyServer server = start(service, web -> web.defaultTimeout(Duration.ofSeconds(30)));
+
+            final long start = System.nanoTime();
+            final WebResponse response = post(server, transport, TEST_PATH, GRPC_WEB_PROTO, EMPTY_MESSAGE, Map.of());
+
+            // As on Helidon: INTERNAL at once, not DEADLINE_EXCEEDED when the call's lifetime ends.
+            assertThat(response.grpcStatus()).isEqualTo(GrpcStatus.INTERNAL.ordinal());
+            assertThat(System.nanoTime() - start).isLessThan(TimeUnit.SECONDS.toNanos(5));
+            assertThat(service.failed.await(2, TimeUnit.SECONDS)).isTrue();
+            assertThat(reported.get()).isInstanceOf(AssertionError.class);
         }
 
         @ParameterizedTest
