@@ -1,19 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.grpc.client.helidon;
 
+import com.hedera.pbj.grpc.common.GrpcDeframer;
+import com.hedera.pbj.grpc.common.GrpcFramer;
+import com.hedera.pbj.grpc.common.client.ClientStreamTransport;
+import com.hedera.pbj.grpc.common.client.GrpcClientCall;
+import com.hedera.pbj.grpc.common.client.GrpcClientCallConfig;
+import com.hedera.pbj.grpc.common.server.DeadlineScheduler;
+import com.hedera.pbj.grpc.common.server.GrpcRequestHeaders;
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.runtime.Codec;
-import com.hedera.pbj.runtime.ParseException;
 import com.hedera.pbj.runtime.grpc.GrpcCall;
-import com.hedera.pbj.runtime.grpc.GrpcCompression;
-import com.hedera.pbj.runtime.grpc.GrpcException;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import io.helidon.common.buffers.BufferData;
+import io.helidon.http.Header;
 import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
-import io.helidon.http.HeaderValues;
 import io.helidon.http.Headers;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.Http2FrameData;
@@ -23,19 +28,28 @@ import io.helidon.webclient.http2.Http2ClientStream;
 import io.helidon.webclient.http2.StreamTimeoutException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.time.Duration;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
-import java.util.stream.Collectors;
+import java.util.function.BiConsumer;
 
 /**
  * A blocking, non-buffering wrapper around an HTTP2 stream that serves a single GRPC call.
  * A client can send requests via the sendRequest() method, and receive replies via a pipeline
  * that this call has been created with via the PbjGrpcClient.createCall() method.
  * <p>
+ * The protocol logic lives in the shared {@link GrpcClientCall}; this class adapts it to a Helidon
+ * {@link Http2ClientStream} and runs a blocking receive loop on the Helidon WebClient executor.
+ * <p>
  * The blocking nature of the implementation allows us to delegate the flow control to the underlying
- * HTTP2 layer entirely. This, of course, assumes that the Pipeline.onNext() method is blocking as well.
+ * HTTP2 layer entirely. Replies are delivered on the receive loop thread, so this assumes that the
+ * Pipeline.onNext() method is blocking as well.
  * <p>
  * If the onNext() method is not blocking and instead simply buffers incoming replies, then the pipeline
  * implementation is responsible for the flow control implementation by making the onNext() call block
@@ -50,9 +64,10 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
 
     private static final BufferData EMPTY_BUFFER_DATA = BufferData.empty();
     private static final HeaderName GRPC_STATUS = HeaderNames.createFromLowercase("grpc-status");
-    private static final HeaderName GRPC_MESSAGE = HeaderNames.createFromLowercase("grpc-message");
-    private static final HeaderName GRPC_ENCODING = HeaderNames.createFromLowercase("grpc-encoding");
-    private static final HeaderName GRPC_ACCEPT_ENCODING = HeaderNames.createFromLowercase("grpc-accept-encoding");
+
+    /** Trailers reporting success, used when Helidon never shows the call's status (see the receive loop). */
+    private static final GrpcRequestHeaders OK_TRAILERS =
+            new HelidonHeaders(WritableHeaders.create().set(GRPC_STATUS, "0"));
 
     private static final PbjGrpcNetworkBytesInspector NO_OP_NETWORK_BYTES_INSPECTOR =
             new PbjGrpcNetworkBytesInspector() {};
@@ -73,25 +88,11 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
     }
 
     private final PbjGrpcClient grpcClient;
-    private final Codec<RequestT> requestCodec;
-    private final Codec<ReplyT> replyCodec;
-    private final Pipeline<ReplyT> pipeline;
-
     private final Http2ClientStream clientStream;
-
-    // grpc-encoding to use for sending requests, e.g. "identity", or "gzip" (w/o quotes)
-    private final String grpcOutgoingEncoding;
+    private final GrpcClientCall<RequestT, ReplyT> call;
 
     /**
-     * Create a new GRPC call, start a replies receiving loop in the underlying Helidon WebClient executor,
-     * and send client HTTP2 headers.
-     * @param grpcClient GRPC client
-     * @param clientStream a client stream
-     * @param requestOptions options such as the authority, content type, etc.
-     * @param fullMethodName a full GRPC method name that includes the fully-qualified service name and the method name
-     * @param requestCodec a PBJ codec for requests that MUST correspond to the content type in the requestOptions
-     * @param replyCodec a PBJ codec for replies that MUST correspond to the content type in the requestOptions
-     * @param pipeline a pipeline for receiving replies
+     * Create a new GRPC call without a deadline. See the other constructor.
      */
     PbjGrpcCall(
             final PbjGrpcClient grpcClient,
@@ -101,58 +102,70 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
             final Codec<RequestT> requestCodec,
             final Codec<ReplyT> replyCodec,
             final Pipeline<ReplyT> pipeline) {
-        this.grpcClient = grpcClient;
-        this.requestCodec = requestCodec;
-        this.replyCodec = replyCodec;
-        this.pipeline = pipeline;
+        this(grpcClient, clientStream, requestOptions, fullMethodName, requestCodec, replyCodec, pipeline, null);
+    }
 
+    /**
+     * Create a new GRPC call, send client HTTP2 headers, and start a replies receiving loop in the underlying Helidon
+     * WebClient executor.
+     * @param grpcClient GRPC client
+     * @param clientStream a client stream
+     * @param requestOptions options such as the authority, content type, etc.
+     * @param fullMethodName a full GRPC method name that includes the fully-qualified service name and the method name
+     * @param requestCodec a PBJ codec for requests that MUST correspond to the content type in the requestOptions
+     * @param replyCodec a PBJ codec for replies that MUST correspond to the content type in the requestOptions
+     * @param pipeline a pipeline for receiving replies
+     * @param deadline the call deadline, or null for none
+     */
+    PbjGrpcCall(
+            final PbjGrpcClient grpcClient,
+            final Http2ClientStream clientStream,
+            final ServiceInterface.RequestOptions requestOptions,
+            final String fullMethodName,
+            final Codec<RequestT> requestCodec,
+            final Codec<ReplyT> replyCodec,
+            final Pipeline<ReplyT> pipeline,
+            final Duration deadline) {
+        this.grpcClient = grpcClient;
         this.clientStream = clientStream;
 
-        if (GrpcCompression.getCompressor(grpcClient.getConfig().encoding()) != null) {
-            this.grpcOutgoingEncoding = grpcClient.getConfig().encoding();
-        } else {
-            this.grpcOutgoingEncoding = GrpcCompression.IDENTITY;
-        }
-
-        // send HEADERS frame
-        final WritableHeaders<?> headers = WritableHeaders.create();
+        final PbjGrpcClientConfig config = grpcClient.getConfig();
         final String authority = requestOptions
                 .authority()
                 .orElseThrow(() -> new IllegalStateException("gRPC request requires an :authority value."));
-        headers.add(Http2Headers.AUTHORITY_NAME, authority);
-        headers.add(Http2Headers.METHOD_NAME, "POST");
-        headers.add(Http2Headers.PATH_NAME, "/" + fullMethodName);
-        headers.add(Http2Headers.SCHEME_NAME, "http");
-        headers.add(HeaderValues.create(HeaderNames.CONTENT_TYPE, requestOptions.contentType()));
-        headers.add(HeaderValues.create(
-                GRPC_ACCEPT_ENCODING, String.join(",", grpcClient.getConfig().acceptEncodings())));
-        headers.add(HeaderValues.create(GRPC_ENCODING, grpcOutgoingEncoding));
+        final GrpcClientCallConfig callConfig = new GrpcClientCallConfig(
+                authority,
+                requestOptions.contentType(),
+                config.encoding(),
+                config.acceptEncodings(),
+                config.maxIncomingBufferSize() - GrpcDeframer.PREFIX_LENGTH,
+                config.maxSize());
+        this.call = new GrpcClientCall<>(
+                fullMethodName,
+                requestCodec,
+                replyCodec,
+                pipeline,
+                requestOptions.metadata(),
+                callConfig,
+                deadline,
+                DeadlineTimer.INSTANCE,
+                new Transport());
 
-        if (requestOptions.metadata() != null && !requestOptions.metadata().isEmpty()) {
-            for (String key : requestOptions.metadata().keySet()) {
-                if (key.startsWith("grpc-")) {
-                    throw new IllegalArgumentException(
-                            "Custom metadata key names must not start with grpc- prefix, got: " + key);
-                }
+        // send HEADERS frame
+        call.start();
 
-                String value = requestOptions.metadata().get(key);
-                if (value != null) {
-                    headers.add(HeaderNames.create(key), value);
-                }
-            }
-        }
-
-        try {
-            clientStream.writeHeaders(Http2Headers.create(headers), false);
-        } catch (final IllegalStateException e) {
-            // Helidon 4.5.6 rejects a new stream on a closed connection with an IllegalStateException, where
-            // earlier versions failed the socket write instead. Keep reporting a closed connection as an I/O failure.
-            throw new UncheckedIOException(new IOException(e.getMessage(), e));
-        }
-
+        grpcClient.callOpened(this);
         // We must start this loop only AFTER writing headers above because that operation initializes
         // an internal buffer in the clientStream. W/o that, we get NPEs when calling clientStream APIs.
-        grpcClient.getWebClient().executor().submit(this::receiveRepliesLoop);
+        try {
+            grpcClient.getWebClient().executor().submit(this::receiveRepliesLoop);
+        } catch (final RuntimeException e) {
+            // The caller gets the exception rather than a call; just reset the stream.
+            grpcClient.callClosed(this);
+            clientStream.cancel();
+            clientStream.close();
+            throw e;
+        }
     }
 
     /**
@@ -162,25 +175,21 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
      */
     @Override
     public void sendRequest(final RequestT request, final boolean endOfStream) {
-        final Bytes requestBytes = requestCodec.toBytes(request);
-        final Bytes bytes = GrpcCompression.getCompressor(grpcOutgoingEncoding).compress(requestBytes);
-        PbjGrpcCall.networkBytesInspector.sent(bytes);
-        final BufferData bufferData =
-                BufferData.create(PbjGrpcDatagramReader.PREFIX_LENGTH + Math.toIntExact(bytes.length()));
-
-        // GRPC datagram header
-        bufferData.write(GrpcCompression.IDENTITY.equals(grpcOutgoingEncoding) ? 0 : 1);
-        bufferData.writeUnsignedInt32(Math.toIntExact(bytes.length()));
-
-        // GRPC datagram data payload
-        bufferData.write(bytes.toByteArray());
-
-        clientStream.writeData(bufferData, endOfStream);
+        call.sendRequest(request, endOfStream);
     }
 
     @Override
     public void completeRequests() {
-        clientStream.writeData(EMPTY_BUFFER_DATA, true);
+        call.completeRequests();
+    }
+
+    /**
+     * Cancel this call: the stream is reset with RST_STREAM CANCELLED and the replies pipeline receives
+     * {@code onError(GrpcException(CANCELLED))}. Does nothing if the call already ended.
+     */
+    @Override
+    public void cancel() {
+        call.cancel();
     }
 
     private boolean isStreamOpen() {
@@ -194,7 +203,6 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
             do {
                 try {
                     http2Headers = clientStream.readHeaders();
-                    // FUTURE WORK: examine the headers to check the content type, encoding, custom headers, etc.
                 } catch (StreamTimeoutException ignored) {
                     // FUTURE WORK: implement an uber timeout to return
 
@@ -205,17 +213,19 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
                     // network.
                     clientStream.sendPing();
                 }
-            } while (http2Headers == null && isStreamOpen());
+            } while (http2Headers == null && isStreamOpen() && !call.isCompleted());
 
-            final GrpcCompression.Decompressor decompressor = GrpcCompression.determineDecompressor(
-                    http2Headers != null && http2Headers.httpHeaders() != null
-                            ? fetchHeader(http2Headers.httpHeaders(), GRPC_ENCODING)
-                            : null);
+            if (http2Headers != null && http2Headers.httpHeaders() != null) {
+                // Google GRPC server can report an erroneous grpc-status in the headers (Trailers-Only).
+                call.onHeaders(new HelidonHeaders(http2Headers.httpHeaders()));
+            }
 
             // read data from stream
-            final PbjGrpcDatagramReader datagramReader =
-                    new PbjGrpcDatagramReader(grpcClient.getConfig().maxIncomingBufferSize());
-            while (isStreamOpen() && !clientStream.trailers().isDone() && clientStream.hasEntity()) {
+            final BufferInput input = new BufferInput();
+            while (!call.isCompleted()
+                    && isStreamOpen()
+                    && !clientStream.trailers().isDone()
+                    && clientStream.hasEntity()) {
                 final Http2FrameData frameData;
                 try {
                     frameData = clientStream.readOne(grpcClient.getConfig().readTimeout());
@@ -226,58 +236,15 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
                     continue;
                 }
                 if (frameData != null) {
-                    BufferData bufferData = frameData.data();
-
-                    // Add data to the reader...
-                    datagramReader.add(bufferData);
-
-                    // ...and then feed all complete GRPC datagrams to the pipeline:
-                    PbjGrpcDatagramReader.Datagram datagram;
-                    while ((datagram = datagramReader.extractNextDatagram()) != null) {
-                        if (datagram.compressedFlag() != 0 && datagram.compressedFlag() != 1) {
-                            throw new IllegalStateException("GRPC datagram compressed flag " + datagram.compressedFlag()
-                                    + " is unsupported. Only 0 and 1 are valid.");
-                        }
-                        final Bytes bytes = datagram.data();
-                        PbjGrpcCall.networkBytesInspector.received(bytes);
-                        // If the compressedFlag is 0, then per the specification, the message isn't compressed
-                        // regardless of the grpc-encoding value:
-                        // https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-HTTP2.md
-                        final Bytes replyBytes = datagram.compressedFlag() == 1
-                                ? GrpcCompression.decompress(
-                                        decompressor,
-                                        bytes,
-                                        grpcClient.getConfig().maxIncomingBufferSize()
-                                                - PbjGrpcDatagramReader.PREFIX_LENGTH)
-                                : bytes;
-
-                        try {
-                            final ReplyT reply = replyCodec.parse(
-                                    replyBytes.toReadableSequentialData(),
-                                    false,
-                                    false,
-                                    Codec.DEFAULT_MAX_DEPTH,
-                                    grpcClient.getConfig().maxSize());
-                            pipeline.onNext(reply);
-                        } catch (ParseException e) {
-                            pipeline.onError(e);
-                            // We won't be able to proceed probably because parsing failed.
-                            // Also, we've just reported an error to the pipeline, which
-                            // means the GRPC call is done. So we finish the call.
-                            // We don't even bother processing headers/trailers at this point.
-                            // The goal is to avoid calling pipeline.onComplete() below.
-                            return;
-                        }
-                    }
-                    // If there's no any complete datagrams yet, then simply keep spinning this loop until
-                    // enough data is received.
+                    input.data = frameData.data();
+                    call.onData(input, false);
+                    input.data = null;
                 }
             }
-
-            // Google GRPC server can report an erroneous grpc-status in the headers.
-            if (processHeaders(clientStream.readHeaders().httpHeaders())) {
+            if (call.isCompleted()) {
                 return;
             }
+
             // PBJ GRPC server reports erroneous grpc-status in the trailer headers, because GRPC specification...
             // Google GRPC server can also use trailers to report the status in certain circumstances, such as when it
             // dies.
@@ -288,67 +255,168 @@ public class PbjGrpcCall<RequestT, ReplyT> implements GrpcCall<RequestT, ReplyT>
                 final Headers trailers = clientStream
                         .trailers()
                         .get(grpcClient.getConfig().readTimeout().toMillis(), TimeUnit.MILLISECONDS);
-                if (processHeaders(trailers)) {
+                if (trailers != null && trailers.contains(GRPC_STATUS)) {
+                    call.onTrailers(new HelidonHeaders(trailers));
                     return;
                 }
             } catch (InterruptedException ignored) {
                 // This is okayish. Reporting this as a replies error doesn't make sense. Re-throwing has no useful
                 // effect.
             } catch (ExecutionException e) {
-                pipeline.onError(e);
+                call.onTransportError(GrpcStatus.UNAVAILABLE, e);
                 return;
             } catch (TimeoutException ignored) {
                 // This is okay, the server doesn't support trailers or died, or the trailers got lost.
             }
-            // Luckily, there's no any other places through which a grpc-status can be reported,
-            // so the above two calls should cover all the possible cases.
-
-            pipeline.onComplete();
+            // Helidon may not show the status at all, for example when the trailers are lost. As this client always
+            // has, treat a stream that ended without an error status as a success.
+            call.onTrailers(OK_TRAILERS);
         } catch (Throwable t) {
             // This method runs in the Helidon WebClient executor, so there's no need to re-throw the exception
             // as this won't produce any useful effects. We only report it to the replies pipeline here for
             // the application code to handle it:
-            pipeline.onError(t);
+            call.onTransportError(GrpcStatus.UNAVAILABLE, t);
         } finally {
             clientStream.close();
+            grpcClient.callClosed(this);
         }
     }
 
-    /** Returns all values of a header, or empty list if header is missing. */
-    private static List<String> fetchHeader(final Headers headers, final HeaderName header) {
-        return headers.contains(header) ? headers.get(header).allValues() : List.of();
-    }
-
-    /**
-     * Process HTTP headers. This method checks the grpc-status header and reports errors to the pipeline
-     * if the status isn't OK. In the future, this method could process other headers as well.
-     * @param headers HTTP headers
-     * @return true if pipeline.onError() was called
-     */
-    private boolean processHeaders(final Headers headers) {
-        boolean onErrorCalled = false;
-        final String message = fetchHeader(headers, GRPC_MESSAGE).stream().collect(Collectors.joining(". "));
-
-        for (String value : fetchHeader(headers, GRPC_STATUS)) {
+    /** The Helidon side of the stream, driven by the shared call core. */
+    private final class Transport implements ClientStreamTransport {
+        @Override
+        public void sendHeaders(final Iterable<Map.Entry<String, String>> headers) {
+            final WritableHeaders<?> http2Headers = WritableHeaders.create();
+            for (final Map.Entry<String, String> header : headers) {
+                http2Headers.add(HeaderNames.create(header.getKey()), header.getValue());
+            }
+            http2Headers.add(Http2Headers.SCHEME_NAME, "http");
             try {
-                final int grpcStatus = Integer.parseInt(value);
-                if (grpcStatus != 0) {
-                    // Not OK
-                    pipeline.onError(new GrpcException(
-                            grpcStatus < GrpcStatus.values().length
-                                    ? GrpcStatus.values()[grpcStatus]
-                                    : GrpcStatus.UNKNOWN,
-                            message));
-                    onErrorCalled = true;
-                }
-            } catch (NumberFormatException ignored) {
-                // a bad server sent an invalid header. This shouldn't happen really.
-                pipeline.onError(
-                        new RuntimeException(String.format("Invalid GRPC_STATUS: %s with message %s", value, message)));
-                onErrorCalled = true;
+                clientStream.writeHeaders(Http2Headers.create(http2Headers), false);
+            } catch (final IllegalStateException e) {
+                // Helidon 4.5.6 rejects a new stream on a closed connection with an IllegalStateException, where
+                // earlier versions failed the socket write instead. Keep reporting a closed connection as an I/O
+                // failure.
+                throw new UncheckedIOException(new IOException(e.getMessage(), e));
             }
         }
 
-        return onErrorCalled;
+        /** Helidon's stream writer applies backpressure by blocking in {@link #sendMessage}, so there is nothing. */
+        @Override
+        public void awaitWritable() {
+            // Nothing to do
+        }
+
+        /** Write one framed message. Blocks in Helidon's writer while the server's flow-control window is full. */
+        @Override
+        public void sendMessage(final Bytes payload, final boolean compressed, final boolean endOfStream) {
+            PbjGrpcCall.networkBytesInspector.sent(payload);
+            final byte[] frame =
+                    GrpcFramer.frame(compressed ? GrpcFramer.COMPRESSED_FLAG : GrpcFramer.UNCOMPRESSED_FLAG, payload);
+            clientStream.writeData(BufferData.create(frame), endOfStream);
+        }
+
+        @Override
+        public void halfClose() {
+            clientStream.writeData(EMPTY_BUFFER_DATA, true);
+        }
+
+        @Override
+        public void cancel() {
+            clientStream.cancel();
+            // Wake the receive loop if it is waiting for the response headers.
+            clientStream.close();
+        }
+
+        /** Replies are delivered on the receive loop thread, so the loop blocks while the application handles one. */
+        @Override
+        public Executor callbackExecutor() {
+            return GrpcServiceOptions.DIRECT_EXECUTOR;
+        }
+
+        /** Helidon returns flow-control credit itself as it reads DATA frames. */
+        @Override
+        public void messageConsumed(final int wireBytes) {
+            // Nothing to do
+        }
+
+        @Override
+        public void messageReceived(final Bytes wirePayload) {
+            PbjGrpcCall.networkBytesInspector.received(wirePayload);
+        }
+    }
+
+    /** A read-only view of Helidon headers. */
+    private record HelidonHeaders(Headers headers) implements GrpcRequestHeaders {
+        @Override
+        public String get(final String lowerCaseName) {
+            final List<String> values = getAll(lowerCaseName);
+            return values.isEmpty() ? null : values.getFirst();
+        }
+
+        @Override
+        public List<String> getAll(final String lowerCaseName) {
+            final HeaderName name = HeaderNames.createFromLowercase(lowerCaseName);
+            return headers.contains(name) ? headers.get(name).allValues() : List.of();
+        }
+
+        @Override
+        public void forEach(final BiConsumer<String, String> action) {
+            for (final Header header : headers) {
+                for (final String value : header.allValues()) {
+                    action.accept(header.name(), value);
+                }
+            }
+        }
+    }
+
+    /** Feeds a Helidon buffer to the deframer. */
+    private static final class BufferInput implements GrpcDeframer.Input {
+        private BufferData data;
+
+        @Override
+        public int available() {
+            return data.available();
+        }
+
+        @Override
+        public int read() {
+            return data.read();
+        }
+
+        @Override
+        public void read(final byte[] destination, final int offset, final int length) {
+            data.read(destination, offset, length);
+        }
+    }
+
+    /**
+     * Runs call deadlines on one shared daemon timer thread, created on first use. Expired deadlines are handed to a
+     * virtual thread, so the reply pipeline's {@code onError} never runs on the timer thread.
+     */
+    private static final class DeadlineTimer implements DeadlineScheduler {
+        static final DeadlineTimer INSTANCE = new DeadlineTimer();
+
+        @Override
+        public Cancellable schedule(final long delayNanos, final Runnable task) {
+            final ScheduledFuture<?> future =
+                    Holder.TIMER.schedule(() -> Thread.startVirtualThread(task), delayNanos, TimeUnit.NANOSECONDS);
+            return () -> future.cancel(false);
+        }
+
+        /** Creates the timer thread on first use. */
+        private static final class Holder {
+            static final ScheduledThreadPoolExecutor TIMER = createTimer();
+
+            private static ScheduledThreadPoolExecutor createTimer() {
+                final ScheduledThreadPoolExecutor timer = new ScheduledThreadPoolExecutor(1, runnable -> {
+                    final Thread thread = new Thread(runnable, "pbj-grpc-client-deadlines");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+                timer.setRemoveOnCancelPolicy(true);
+                return timer;
+            }
+        }
     }
 }

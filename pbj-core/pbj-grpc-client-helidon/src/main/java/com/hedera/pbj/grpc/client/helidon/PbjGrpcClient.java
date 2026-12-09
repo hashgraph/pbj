@@ -7,6 +7,7 @@ import com.hedera.pbj.runtime.grpc.GrpcCall;
 import com.hedera.pbj.runtime.grpc.GrpcClient;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
+import edu.umd.cs.findbugs.annotations.Nullable;
 import io.helidon.http.http2.Http2Settings;
 import io.helidon.webclient.api.ClientConnection;
 import io.helidon.webclient.api.ClientUri;
@@ -27,6 +28,8 @@ import java.time.Duration;
 import java.util.Collections;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * A PBJ GRPC client that uses the Helidon WebClient and its HTTP2 client implementation to call remote GRPC services.
@@ -45,6 +48,9 @@ public final class PbjGrpcClient implements GrpcClient, AutoCloseable {
 
     private final ClientConnection clientConnection;
     private final Http2ClientConnection connection;
+
+    /** Calls whose receive loop is still running. */
+    private final Set<PbjGrpcCall<?, ?>> openCalls = ConcurrentHashMap.newKeySet();
 
     /**
      * Create a new PBJ GRPC client.
@@ -67,8 +73,19 @@ public final class PbjGrpcClient implements GrpcClient, AutoCloseable {
         this.connection = createHttp2ClientConnection(clientConnection);
     }
 
+    /**
+     * Close this client: every open call is cancelled first, so its replies pipeline receives
+     * {@code onError(GrpcException(CANCELLED))}, then the connection is closed.
+     */
     @Override
     public void close() {
+        for (final PbjGrpcCall<?, ?> call : openCalls) {
+            call.cancel();
+        }
+        if (connection == null) {
+            // Must be a unit test, there's no any actual connections established, nothing to close.
+            return;
+        }
         try {
             connection.close();
         } catch (UncheckedIOException e) {
@@ -98,15 +115,51 @@ public final class PbjGrpcClient implements GrpcClient, AutoCloseable {
             final Codec<ReplyT> replyCodec,
             final Pipeline<ReplyT> pipeline,
             final Map<String, String> metadata) {
+        return createCall(fullMethodName, requestCodec, replyCodec, pipeline, metadata, null);
+    }
+
+    /**
+     * Create a new GRPC call with an optional deadline. The deadline is sent to the service in the
+     * {@code grpc-timeout} header, and when it expires the call is cancelled and the replies pipeline receives
+     * {@code onError(GrpcException(DEADLINE_EXCEEDED))}.
+     *
+     * @param <RequestT> request type
+     * @param <ReplyT> reply type
+     * @param fullMethodName a full GRPC method name that includes the fully-qualified service name and the method name
+     * @param requestCodec a PBJ codec for requests that MUST correspond to the content type in the PbjGrpcClientConfig
+     * @param replyCodec a PBJ codec for replies that MUST correspond to the content type in the PbjGrpcClientConfig
+     * @param pipeline a pipeline for receiving replies
+     * @param metadata metadata to be sent to the service
+     * @param deadline the call deadline, or null for none
+     */
+    @Override
+    public <RequestT, ReplyT> GrpcCall<RequestT, ReplyT> createCall(
+            final String fullMethodName,
+            final Codec<RequestT> requestCodec,
+            final Codec<ReplyT> replyCodec,
+            final Pipeline<ReplyT> pipeline,
+            final Map<String, String> metadata,
+            @Nullable final Duration deadline) {
         final Options options = new Options(Optional.of(resolvedAuthority), config.contentType(), metadata);
-        return new PbjGrpcCall(
+        return new PbjGrpcCall<>(
                 this,
                 createPbjGrpcClientStream(connection, clientConnection),
                 options,
                 fullMethodName,
                 requestCodec,
                 replyCodec,
-                pipeline);
+                pipeline,
+                deadline);
+    }
+
+    /** Track a call whose receive loop has started, so {@link #close()} can cancel it. */
+    void callOpened(final PbjGrpcCall<?, ?> call) {
+        openCalls.add(call);
+    }
+
+    /** Stop tracking a call whose receive loop has ended. */
+    void callClosed(final PbjGrpcCall<?, ?> call) {
+        openCalls.remove(call);
     }
 
     WebClient getWebClient() {

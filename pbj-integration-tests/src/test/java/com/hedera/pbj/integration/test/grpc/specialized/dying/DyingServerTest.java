@@ -3,14 +3,16 @@ package com.hedera.pbj.integration.test.grpc.specialized.dying;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
-import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.hedera.pbj.integration.grpc.GrpcTestUtils;
 import com.hedera.pbj.integration.grpc.PortsAllocator;
 import com.hedera.pbj.integration.test.grpc.GrpcServerGreeterHandle;
 import com.hedera.pbj.integration.test.grpc.specialized.SeparateJVMRunner;
 import com.hedera.pbj.runtime.grpc.GrpcClient;
+import com.hedera.pbj.runtime.grpc.GrpcException;
+import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import java.io.UncheckedIOException;
 import java.util.ArrayList;
@@ -102,7 +104,10 @@ public class DyingServerTest {
             assertEquals(List.of(), replies);
 
             assertEquals(1, errors.size());
-            assertTrue(errors.get(0) instanceof UncheckedIOException);
+            // A lost connection is reported as UNAVAILABLE, with the I/O failure as the cause.
+            final GrpcException error = assertInstanceOf(GrpcException.class, errors.get(0));
+            assertEquals(GrpcStatus.UNAVAILABLE, error.status());
+            assertInstanceOf(UncheckedIOException.class, error.getCause());
 
             assertFalse(completed.get());
         }
