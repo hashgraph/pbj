@@ -564,7 +564,8 @@ final class DirectBufferedData extends BufferedData {
 
     /**
      * Performs bulk comparison of data at the given offset with the provided byte array.
-     * Uses UnsafeUtils for efficient memory operations when data length exceeds threshold.
+     * Uses UnsafeUtils for efficient memory operations. Callers use it only for data longer than
+     * {@code BULK_COMPARISON_THRESHOLD} bytes.
      *
      * @param offset the offset in this buffer to start comparison
      * @param compareData the byte array to compare against
@@ -572,12 +573,6 @@ final class DirectBufferedData extends BufferedData {
      * @return true if the data matches, false otherwise
      */
     private boolean bulkContains(final long offset, final byte[] compareData, final int compareLength) {
-        // For small data, use the default implementation to avoid overhead
-        if (compareLength <= BULK_COMPARISON_THRESHOLD) {
-            return super.contains(offset, compareData);
-        }
-
-        // For larger data, use bulk comparison via UnsafeUtils
         final byte[] tempArray = new byte[compareLength];
         UnsafeUtils.getDirectBufferToArray(buffer, offset, tempArray, 0, compareLength);
         return Arrays.equals(tempArray, compareData);
@@ -598,6 +593,11 @@ final class DirectBufferedData extends BufferedData {
         if (length() - offset < bytes.length) {
             // No way we could have a match -> return false.
             return false;
+        }
+
+        // For small data, use the default implementation to avoid overhead
+        if (bytes.length <= BULK_COMPARISON_THRESHOLD) {
+            return super.contains(offset, bytes);
         }
 
         return bulkContains(offset, bytes, bytes.length);

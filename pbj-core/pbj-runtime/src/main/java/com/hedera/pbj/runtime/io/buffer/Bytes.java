@@ -790,7 +790,7 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
             throw new IllegalArgumentException("Negative len not allowed");
         }
         byte[] ret = new byte[len];
-        getBytes(offset, ret);
+        getBytes(offset, ret, 0, ret.length);
         return ret;
     }
 
