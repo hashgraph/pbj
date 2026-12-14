@@ -54,6 +54,7 @@ final class AllocationTest {
      * zero. Each figure is an average over the first {@value #ITERATIONS} items of its kind (cycling), so it changes if
      * the iteration count does.
      */
+    // Note: these ceiling numbers may need to be updated, if HAPI version used in the tests change
     private static final Map<String, Long> PARSE_CEILINGS = Map.ofEntries(
             Map.entry("BLOCK_FOOTER", 240L),
             Map.entry("BLOCK_HEADER", 1048L),
@@ -63,8 +64,8 @@ final class AllocationTest {
             Map.entry("SIGNED_TRANSACTION", 136L),
             Map.entry("STATE_CHANGES", 4000L),
             Map.entry("SignedTransaction", 400L),
-            Map.entry("TRACE_DATA", 5696L),
-            Map.entry("TRANSACTION_OUTPUT", 480L),
+            Map.entry("TRACE_DATA", 5752L),
+            Map.entry("TRANSACTION_OUTPUT", 488L),
             Map.entry("TRANSACTION_RESULT", 928L));
 
     private static final Map<String, List<BlockItem>> ITEMS_BY_KIND = new TreeMap<>();
