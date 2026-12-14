@@ -533,7 +533,7 @@ public final class TestGenerator implements Generator {
                     if (!dataBuffer.equals(dataBuffer2)) {
                         fail("Sequential / random access writes must produce identical bytes");
                     }
-                
+
                     java.util.Arrays.fill(bytesArray, (byte) 0);
                     $modelClassName.PROTOBUF.write(modelObj, bytesArray, 0);
 
