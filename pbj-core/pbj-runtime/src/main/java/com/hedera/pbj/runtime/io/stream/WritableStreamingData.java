@@ -2,7 +2,6 @@
 package com.hedera.pbj.runtime.io.stream;
 
 import com.hedera.pbj.runtime.io.WritableSequentialData;
-import com.hedera.pbj.runtime.io.buffer.BufferedData;
 import com.hedera.pbj.runtime.io.buffer.RandomAccessData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.Closeable;
@@ -12,6 +11,7 @@ import java.io.OutputStream;
 import java.io.UncheckedIOException;
 import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.Objects;
 
 /**
@@ -28,6 +28,11 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
     private long limit = Long.MAX_VALUE;
     /** The maximum capacity. Normally this is unbounded ({@link Long#MAX_VALUE})*/
     private final long capacity;
+    /**
+     * Holds the bytes of one int or long, so they go to the stream in one write instead of one write per byte.
+     * Created on first use, so a wrapper that never writes an int or long doesn't allocate it.
+     */
+    private ByteBuffer numberBuffer;
 
     /**
      * Creates a {@code WritableStreamingData} built on top of the specified underlying output stream.
@@ -205,11 +210,11 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
             return;
         }
 
-        if (remaining() < src.remaining()) {
+        final long len = src.remaining();
+        if (remaining() < len) {
             throw new BufferOverflowException();
         }
 
-        final long len = src.remaining();
         if (len == 0) {
             // Nothing to do
             return;
@@ -230,28 +235,90 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull BufferedData src) throws BufferOverflowException, UncheckedIOException {
-        if (remaining() < src.remaining()) {
+    public void writeBytes(@NonNull final RandomAccessData src) {
+        final long len = src.length();
+        if (remaining() < len) {
             throw new BufferOverflowException();
         }
-        final int pos = Math.toIntExact(src.position());
-        final int len = Math.toIntExact(src.remaining());
-        src.writeTo(out, pos, len);
-        position += len;
-        src.position(src.position() + len);
+        position += src.writeTo(out);
+    }
+
+    @Override
+    public void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length) {
+        if (remaining() < length) {
+            throw new BufferOverflowException();
+        }
+        position += src.writeTo(out, offset, length);
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final RandomAccessData src) {
-        final long len = src.length();
-        if (remaining() < len) {
+    public void writeInt(final int value) {
+        writeIntBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeInt(final int value, @NonNull final ByteOrder byteOrder) {
+        writeIntBytes(value, byteOrder);
+    }
+
+    /**
+     * Writes the four bytes of an int with one call to the stream. Both {@code writeInt} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeIntBytes(final int value, final ByteOrder byteOrder) {
+        if (remaining() < Integer.BYTES) {
             throw new BufferOverflowException();
         }
-        src.writeTo(out);
-        position += len;
+
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putInt(0, value);
+        try {
+            out.write(localBuffer.array(), 0, Integer.BYTES);
+            position += Integer.BYTES;
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeLong(final long value) {
+        writeLongBytes(value, ByteOrder.BIG_ENDIAN);
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
+    public void writeLong(final long value, @NonNull final ByteOrder byteOrder) {
+        writeLongBytes(value, byteOrder);
+    }
+
+    /**
+     * Writes the eight bytes of a long with one call to the stream. Both {@code writeLong} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private void writeLongBytes(final long value, final ByteOrder byteOrder) {
+        if (remaining() < Long.BYTES) {
+            throw new BufferOverflowException();
+        }
+
+        final ByteBuffer localBuffer = numberBuffer();
+        localBuffer.order(byteOrder).putLong(0, value);
+        try {
+            out.write(localBuffer.array(), 0, Long.BYTES);
+            position += Long.BYTES;
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     // ================================================================================================================
@@ -263,5 +330,13 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
     @Override
     public void flush() throws IOException {
         out.flush();
+    }
+
+    /** Returns the buffer for one int or long, and creates it on first use */
+    private ByteBuffer numberBuffer() {
+        if (numberBuffer == null) {
+            numberBuffer = ByteBuffer.allocate(Long.BYTES);
+        }
+        return numberBuffer;
     }
 }

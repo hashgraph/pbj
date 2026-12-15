@@ -14,6 +14,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -38,6 +39,12 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
 
     /** Set to true when we encounter -1 from the underlying stream, or this instance is closed */
     private boolean eof = false;
+
+    /**
+     * Holds the bytes of one int or long, so they come from the stream in one read instead of one read per byte.
+     * Created on first use, so a wrapper that never reads an int or long doesn't allocate it.
+     */
+    private ByteBuffer numberBuffer;
 
     /**
      * Creates a new streaming data object on top of a given input stream.
@@ -267,5 +274,83 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public int readInt() {
+        return readIntBytes(ByteOrder.BIG_ENDIAN);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public int readInt(@NonNull final ByteOrder byteOrder) {
+        return readIntBytes(byteOrder);
+    }
+
+    /**
+     * Reads the four bytes of an int with one call to the stream. Both {@code readInt} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private int readIntBytes(final ByteOrder byteOrder) {
+        if (remaining() < Integer.BYTES) {
+            throw new BufferUnderflowException();
+        }
+        final ByteBuffer localBuffer = numberBuffer();
+        final int bytesRead;
+        try {
+            bytesRead = in.readNBytes(localBuffer.array(), 0, Integer.BYTES);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        position += bytesRead;
+        if (bytesRead < Integer.BYTES) {
+            eof = true;
+            throw new EOFException();
+        }
+        return localBuffer.order(byteOrder).getInt(0);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public long readLong() {
+        return readLongBytes(ByteOrder.BIG_ENDIAN);
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public long readLong(@NonNull final ByteOrder byteOrder) {
+        return readLongBytes(byteOrder);
+    }
+
+    /**
+     * Reads the eight bytes of a long with one call to the stream. Both {@code readLong} methods call it, so neither
+     * calls the other, and a subclass that overrides one of them can't make them call each other forever.
+     */
+    private long readLongBytes(final ByteOrder byteOrder) {
+        if (remaining() < Long.BYTES) {
+            throw new BufferUnderflowException();
+        }
+        final ByteBuffer localBuffer = numberBuffer();
+        final int bytesRead;
+        try {
+            bytesRead = in.readNBytes(localBuffer.array(), 0, Long.BYTES);
+        } catch (final IOException e) {
+            throw new UncheckedIOException(e);
+        }
+        position += bytesRead;
+        if (bytesRead < Long.BYTES) {
+            eof = true;
+            throw new EOFException();
+        }
+        return localBuffer.order(byteOrder).getLong(0);
+    }
+
+    /** Returns the buffer for one int or long, and creates it on first use */
+    private ByteBuffer numberBuffer() {
+        if (numberBuffer == null) {
+            numberBuffer = ByteBuffer.allocate(Long.BYTES);
+        }
+        return numberBuffer;
     }
 }
