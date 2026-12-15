@@ -273,7 +273,7 @@ public interface RandomAccessData {
 
         // Otherwise we need to read the data into a new buffer and return it
         final var buf = new byte[Math.toIntExact(length)];
-        if (getBytes(offset, buf) != length) {
+        if (getBytes(offset, buf, 0, buf.length) != length) {
             throw new BufferUnderflowException();
         }
         return Bytes.wrap(buf);
@@ -744,7 +744,7 @@ public interface RandomAccessData {
         }
 
         final var data = new byte[Math.toIntExact(len)];
-        getBytes(offset, data);
+        getBytes(offset, data, 0, data.length);
         return new String(data, StandardCharsets.UTF_8);
     }
 

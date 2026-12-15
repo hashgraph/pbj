@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.runtime.hashing;
 
+import static java.nio.ByteOrder.BIG_ENDIAN;
+import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
@@ -8,9 +10,11 @@ import com.hedera.pbj.runtime.io.buffer.BufferedData;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import com.hedera.pbj.runtime.io.buffer.MemoryData;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Arrays;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -47,6 +51,41 @@ public class WritableMessageDigestTest {
         final WritableMessageDigest wmd = new WritableMessageDigest(buildDigest());
         wmd.writeByte(b);
 
+        assertArrayEquals(ctrlDigest.digest(), wmd.digest());
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {Integer.MIN_VALUE, -1, 0, 1, 0x01020304, Integer.MAX_VALUE})
+    void testWriteInt(int value) {
+        assertDigestOf(intBytes(value, BIG_ENDIAN), wmd -> wmd.writeInt(value));
+        assertDigestOf(intBytes(value, BIG_ENDIAN), wmd -> wmd.writeInt(value, BIG_ENDIAN));
+        assertDigestOf(intBytes(value, LITTLE_ENDIAN), wmd -> wmd.writeInt(value, LITTLE_ENDIAN));
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {Long.MIN_VALUE, -1L, 0L, 1L, 0x0102030405060708L, Long.MAX_VALUE})
+    void testWriteLong(long value) {
+        assertDigestOf(longBytes(value, BIG_ENDIAN), wmd -> wmd.writeLong(value));
+        assertDigestOf(longBytes(value, BIG_ENDIAN), wmd -> wmd.writeLong(value, BIG_ENDIAN));
+        assertDigestOf(longBytes(value, LITTLE_ENDIAN), wmd -> wmd.writeLong(value, LITTLE_ENDIAN));
+    }
+
+    private static byte[] intBytes(final int value, final ByteOrder byteOrder) {
+        return ByteBuffer.allocate(Integer.BYTES).order(byteOrder).putInt(value).array();
+    }
+
+    private static byte[] longBytes(final long value, final ByteOrder byteOrder) {
+        return ByteBuffer.allocate(Long.BYTES).order(byteOrder).putLong(value).array();
+    }
+
+    private static void assertDigestOf(final byte[] expected, final Consumer<WritableMessageDigest> write) {
+        final MessageDigest ctrlDigest = buildDigest();
+        ctrlDigest.update(expected);
+
+        final WritableMessageDigest wmd = new WritableMessageDigest(buildDigest());
+        write.accept(wmd);
+
+        assertEquals(expected.length, wmd.position());
         assertArrayEquals(ctrlDigest.digest(), wmd.digest());
     }
 

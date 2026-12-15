@@ -5,6 +5,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import com.hedera.pbj.runtime.io.ReadableSequentialData;
@@ -19,6 +20,7 @@ import java.io.InputStream;
 import java.io.UncheckedIOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -237,6 +239,22 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
             final var i = stream.readInt();
         });
         assertEquals(0, stream.readBytes(read));
+    }
+
+    @Test
+    @DisplayName("Reading a number past the end of the stream throws EOFException and counts the bytes read")
+    void readNumberPastEndOfStream() {
+        // Given streams that end partway through an int and partway through a long
+        final var intStream = new ReadableStreamingData(new ByteArrayInputStream(new byte[] {1, 2}));
+        final var longStream = new ReadableStreamingData(new ByteArrayInputStream(new byte[] {1, 2, 3, 4, 5}));
+        // When we read the number, then we get EOFException
+        assertThrows(EOFException.class, intStream::readInt);
+        assertThrows(EOFException.class, () -> longStream.readLong(ByteOrder.LITTLE_ENDIAN));
+        // And the position counts the bytes that were read, and nothing is left
+        assertEquals(2, intStream.position());
+        assertEquals(5, longStream.position());
+        assertFalse(intStream.hasRemaining());
+        assertFalse(longStream.hasRemaining());
     }
 
     @Test

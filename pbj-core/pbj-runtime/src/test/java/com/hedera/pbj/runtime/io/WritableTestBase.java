@@ -90,6 +90,20 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // And when we get to the end, all the bytes were received by the underlying stream
             assertThat(extractWrittenBytes(seq)).isEqualTo(bytes);
         }
+
+        @Test
+        @DisplayName("Bytes written with writeByte2, writeByte3 and writeByte4 end up in the sequence in order")
+        void writeTwoToFourBytes() {
+            // Given a sequence
+            final var seq = sequence();
+            // When we write two, three and four bytes at a time
+            seq.writeByte2((byte) 1, (byte) 2);
+            seq.writeByte3((byte) 3, (byte) 4, (byte) 5);
+            seq.writeByte4((byte) 6, (byte) 7, (byte) 8, (byte) 9);
+            // Then the position moved by nine, and the bytes are in the order they were given
+            assertThat(seq.position()).isEqualTo(9);
+            assertThat(extractWrittenBytes(seq)).isEqualTo(new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9});
+        }
     }
 
     @Nested
