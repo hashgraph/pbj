@@ -521,8 +521,7 @@ public final class ProtoArrayWriterTools {
         if (skipDefault && !field.oneOf() && value == 0) return 0;
         int bytesWritten = 0;
         bytesWritten += writeTag(output, offset, field, WIRE_TYPE_FIXED_32_BIT);
-        INTEGER_LITTLE_ENDIAN.set(output, offset + bytesWritten, value);
-        bytesWritten += Integer.BYTES;
+        bytesWritten += writeFixed32NoTag(output, offset + bytesWritten, value);
         return bytesWritten;
     }
 
@@ -646,8 +645,7 @@ public final class ProtoArrayWriterTools {
         if (skipDefault && !field.oneOf() && value == 0L) return 0;
         int bytesWritten = 0;
         bytesWritten += writeTag(output, offset, field, WIRE_TYPE_FIXED_64_BIT);
-        LONG_LITTLE_ENDIAN.set(output, offset + bytesWritten, value);
-        bytesWritten += Long.BYTES;
+        bytesWritten += writeFixed64NoTag(output, offset + bytesWritten, value);
         return bytesWritten;
     }
 
