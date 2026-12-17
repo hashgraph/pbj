@@ -346,6 +346,11 @@ public final class MemoryData
     // WritableSequentialData
 
     @Override
+    public boolean isReadOnly() {
+        return segment.isReadOnly();
+    }
+
+    @Override
     public void writeByte(final byte b) throws BufferOverflowException {
         if (position >= limit) {
             throw new BufferOverflowException();

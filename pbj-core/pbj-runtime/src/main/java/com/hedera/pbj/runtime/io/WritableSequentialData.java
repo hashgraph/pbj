@@ -11,13 +11,39 @@ import java.nio.BufferOverflowException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
 import java.util.Objects;
 
 /**
  * A writable {@link SequentialData}. As with {@link SequentialData}, this may be backed by a stream,
  * array, buffer, or other form of sequential data.
+ *
+ * <p><b>When a copy fails.</b> A copy method checks its arguments, the room, and whether the destination is read-only
+ * before it moves anything. If a check fails, the method throws and nothing changes. An error in the middle of a copy,
+ * such as an I/O error or a destination that is closed, comes with no such promise. Some bytes may have moved. Do not
+ * use the stream again.
  */
 public interface WritableSequentialData extends SequentialData {
+
+    /**
+     * Tells whether this object is read-only, so that every write into it fails.
+     *
+     * <p>A copy method asks this before it moves the first byte, because some sources, such as a stream, can't take a
+     * byte back. The default implementation returns {@code false}. A class whose instances can be read-only should
+     * override it.
+     *
+     * @return {@code true} if this object is read-only
+     */
+    default boolean isReadOnly() {
+        return false;
+    }
+
+    /** Throws if this object is read-only and there is something to write into it. */
+    private void checkNotReadOnly(final long length) {
+        if (length > 0 && isReadOnly()) {
+            throw new ReadOnlyBufferException();
+        }
+    }
 
     /**
      * Writes the given byte at the current {@link #position()}, and then increments the {@link #position()}.
@@ -103,6 +129,15 @@ public interface WritableSequentialData extends SequentialData {
             throw new IllegalArgumentException("length must be >= 0");
         }
 
+        if (length == 0) {
+            return;
+        }
+        Objects.checkFromIndexSize(offset, length, src.length);
+        if (length > remaining()) {
+            throw new BufferOverflowException();
+        }
+        checkNotReadOnly(length);
+
         for (int i = offset; i < (offset + length); i++) {
             writeByte(src[i]);
         }
@@ -123,9 +158,14 @@ public interface WritableSequentialData extends SequentialData {
             throw new BufferOverflowException();
         }
 
-        while (src.hasRemaining()) {
-            writeByte(src.get());
+        // Read by index and move the source's position last, so that a failed write leaves it where it was.
+        final int srcPos = src.position();
+        final int len = src.remaining();
+        checkNotReadOnly(len);
+        for (int i = 0; i < len; i++) {
+            writeByte(src.get(srcPos + i));
         }
+        src.position(srcPos + len);
     }
 
     /**
@@ -141,6 +181,7 @@ public interface WritableSequentialData extends SequentialData {
         if (remaining() < len) {
             throw new BufferOverflowException();
         }
+        checkNotReadOnly(len);
         for (long i = 0; i < len; i++) {
             writeByte(src.getByte(i));
         }
@@ -170,6 +211,7 @@ public interface WritableSequentialData extends SequentialData {
         if (offset > src.length() - length) {
             throw new BufferUnderflowException();
         }
+        checkNotReadOnly(length);
         for (long i = 0; i < length; i++) {
             writeByte(src.getByte(offset + i));
         }
@@ -188,6 +230,8 @@ public interface WritableSequentialData extends SequentialData {
      *            are read. If maxLength is 0 or less, then nothing is read and 0 is returned.
      * @return The number of bytes read from the stream, or 0 if the end of stream was reached without reading bytes.
      * @throws IllegalArgumentException if {@code len} is negative
+     * @throws ReadOnlyBufferException if this object is read-only. This can happen even when the stream has no bytes
+     *            left, because only reading shows where a stream ends.
      * @throws UncheckedIOException if an I/O error occurs
      */
     default int writeBytes(@NonNull final InputStream src, final int maxLength) throws UncheckedIOException {
@@ -208,6 +252,9 @@ public interface WritableSequentialData extends SequentialData {
         if (numBytesToRead == 0) {
             return 0;
         }
+
+        // The stream can't take a byte back, so find out if this object is read-only before reading the first one.
+        checkNotReadOnly(numBytesToRead);
 
         // In this default implementation, we use a small buffer for reading from the stream.
         try {

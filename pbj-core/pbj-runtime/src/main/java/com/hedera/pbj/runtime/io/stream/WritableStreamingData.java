@@ -175,6 +175,9 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
             throw new BufferOverflowException();
         }
 
+        // Not every stream checks the range before it writes the first byte
+        Objects.checkFromIndexSize(offset, length, src.length);
+
         try {
             out.write(src, offset, length);
             position += length;

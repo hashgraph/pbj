@@ -138,11 +138,18 @@ final class RandomAccessSequenceAdapter implements ReadableSequentialData {
         final var dstPos = dst.position();
         final var length = Math.min(dst.remaining(), remaining());
         final var finalLimit = dstPos + Math.min(length, dst.remaining());
+        final var dstLimit = dst.limit();
         dst.limit(Math.toIntExact(finalLimit));
         if (length == 0) {
             return 0;
         }
-        delegate.getBytes(start + position, dst);
+        try {
+            delegate.getBytes(start + position, dst);
+        } catch (final RuntimeException e) {
+            // A failed copy leaves the destination as it was, including its limit
+            dst.limit(dstLimit);
+            throw e;
+        }
         position += length;
         return length;
     }
@@ -155,11 +162,18 @@ final class RandomAccessSequenceAdapter implements ReadableSequentialData {
         final var dstPos = dst.position();
         final var length = Math.min(dst.remaining(), remaining());
         final var finalLimit = dstPos + Math.min(length, dst.remaining());
+        final var dstLimit = dst.limit();
         dst.limit(Math.toIntExact(finalLimit));
         if (length == 0) {
             return 0;
         }
-        delegate.getBytes(start + position, dst);
+        try {
+            delegate.getBytes(start + position, dst);
+        } catch (final RuntimeException e) {
+            // A failed copy leaves the destination as it was, including its limit
+            dst.limit(dstLimit);
+            throw e;
+        }
         position += length;
         return length;
     }
