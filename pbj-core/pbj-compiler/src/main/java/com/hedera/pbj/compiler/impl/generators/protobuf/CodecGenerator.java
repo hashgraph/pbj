@@ -59,8 +59,8 @@ public final class CodecGenerator implements Generator {
                 System.err.printf("WriterGenerator Warning - Unknown element: %s -- %s%n", item, item.getText());
             }
         }
-        final String writeSequentialMethod =
-                CodecWriteMethodGenerator.generateSequentialWriteMethod(modelClassName, schemaClassName, fields);
+        final String writeSequentialMethod = CodecWriteMethodGenerator.generateSequentialWriteMethod(
+                modelClassName, schemaClassName, fields, lookupHelper);
         final String writeRandomAccessMethod =
                 CodecWriteMethodGenerator.generateRandomAccessWriteMethod(modelClassName, schemaClassName, fields);
         final String writeByteArrayMethod = CodecWriteByteArrayMethodGenerator.generateWriteMethod(
