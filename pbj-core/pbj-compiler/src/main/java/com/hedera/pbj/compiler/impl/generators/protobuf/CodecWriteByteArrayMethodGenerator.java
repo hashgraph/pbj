@@ -75,6 +75,11 @@ final class CodecWriteByteArrayMethodGenerator {
         // spotless:on
     }
 
+    /** The Java name of a oneof's kind enum, such as {@code Model.ChoiceOneOfType}. */
+    private static String oneOfTypeName(final String modelClassName, final OneOfField oneOf) {
+        return "%s.%sOneOfType".formatted(modelClassName, oneOf.nameCamelFirstUpper());
+    }
+
     /** Write a field with the {@code ProtoArrayWriterTools} helpers, as before, without its own oneof guard. */
     private static String fallback(final Field field, final String modelClassName, final String schemaClassName) {
         return generateFieldWriteLines(field, modelClassName, schemaClassName, valueCode(field), true, false) + "\n";
@@ -129,7 +134,7 @@ final class CodecWriteByteArrayMethodGenerator {
 
         if (field.parent() != null) {
             final OneOfField oneOfField = field.parent();
-            final String oneOfType = "%s.%sOneOfType".formatted(modelClassName, oneOfField.nameCamelFirstUpper());
+            final String oneOfType = oneOfTypeName(modelClassName, oneOfField);
             getValueCode = "(%s)data.%s().as()".formatted(field.javaFieldType(), oneOfField.nameCamelFirstLower());
             prefix = oneOfGuard
                     ? prefix
