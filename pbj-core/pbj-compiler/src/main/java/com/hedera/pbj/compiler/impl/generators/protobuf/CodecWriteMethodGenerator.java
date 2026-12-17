@@ -58,9 +58,9 @@ final class CodecWriteMethodGenerator {
             public static void writeTo(@NonNull final $modelClass data, @NonNull final WritableSequentialData out)
                     throws IOException {
             $fieldWriteLines
-                final List<UnknownField> unknownFields = data.getUnknownFields();
-                for (int i = 0; i < unknownFields.size(); i++) {
-                    final UnknownField uf = unknownFields.get(i);
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     out.writeVarInt(tag, false);
                     uf.bytes().writeTo(out);
@@ -71,16 +71,6 @@ final class CodecWriteMethodGenerator {
             .replace("$fieldWriteLines", fieldWriteLines.indent(DEFAULT_INDENT))
             .indent(DEFAULT_INDENT);
         // spotless:on
-    }
-
-    /** Java code reading a field outside a oneof from {@code data}. */
-    private static String valueCode(final Field field) {
-        if (field.type() == Field.FieldType.ENUM) {
-            return field.repeated()
-                    ? "data.%sProtoOrdinals()".formatted(field.nameCamelFirstLower())
-                    : "data.%sProtoOrdinal()".formatted(field.nameCamelFirstLower());
-        }
-        return "data.%s()".formatted(field.nameCamelFirstLower());
     }
 
     private static String buildFieldWriteLines(
@@ -250,9 +240,10 @@ final class CodecWriteMethodGenerator {
             protected final long writeImpl(@NonNull $modelClass data, @NonNull final RandomAccessData out, final long offset) throws IOException {
                 long bytesWritten = 0;
                 $fieldWriteLines
-                final List<UnknownField> unknownFields = data.getUnknownFields();
-                for (int i = 0; i < unknownFields.size(); i++) {
-                    final UnknownField uf = unknownFields.get(i);
+                // Write unknown fields if there are any
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     bytesWritten += out.putVarInt(offset + bytesWritten, tag, false);
                     bytesWritten += uf.bytes().writeTo(out, offset + bytesWritten);

@@ -59,7 +59,6 @@ class ByteArrayWriterGenerationTest {
         final String codec = Files.readString(out.resolve("local/codec/HolderProtoCodec.java"));
         final String writer = codec.substring(
                 codec.indexOf("public static int writeTo("), codec.indexOf("public int measureRecord("));
-        //        final String writer = codec.substring(codec.indexOf("public static int writeTo("));
         // generated in this build: direct static calls, for singular, repeated and oneof fields
         assertTrue(writer.contains("local.codec.LocalProtoCodec.writeTo(local, output"), writer);
         assertTrue(writer.contains("local.codec.LocalProtoCodec.writeTo(item, output"), writer);
