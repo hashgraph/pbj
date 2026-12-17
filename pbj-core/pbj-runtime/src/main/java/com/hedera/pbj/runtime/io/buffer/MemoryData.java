@@ -384,7 +384,7 @@ public final class MemoryData
     }
 
     @Override
-    public void writeBytes(@NonNull final byte[] src, final int offset, final int length)
+    public int writeBytes(@NonNull final byte[] src, final int offset, final int length)
             throws BufferOverflowException, UncheckedIOException {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
@@ -395,10 +395,11 @@ public final class MemoryData
 
         MemorySegment.copy(MemorySegment.ofArray(src), offset, segment, position, length);
         position += length;
+        return length;
     }
 
     @Override
-    public void writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
+    public int writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
         final int srcRemaining = src.remaining();
         if (remaining() < srcRemaining) {
             throw new BufferOverflowException();
@@ -407,10 +408,11 @@ public final class MemoryData
         MemorySegment.copy(MemorySegment.ofBuffer(src), 0, segment, position, srcRemaining);
         position += srcRemaining;
         src.position(src.position() + srcRemaining);
+        return srcRemaining;
     }
 
     @Override
-    public void writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
+    public long writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
         if (remaining() < src.length()) {
             throw new BufferOverflowException();
         }
@@ -420,10 +422,11 @@ public final class MemoryData
         final long bytesWritten = src.writeTo(this, position);
         assert bytesWritten == src.length();
         position(position + bytesWritten);
+        return bytesWritten;
     }
 
     @Override
-    public void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
+    public long writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
             throws BufferOverflowException {
         if (remaining() < length) {
             throw new BufferOverflowException();
@@ -434,6 +437,7 @@ public final class MemoryData
         final long bytesWritten = src.writeTo(this, position, offset, length);
         assert bytesWritten == length;
         position(position + bytesWritten);
+        return bytesWritten;
     }
 
     @Override

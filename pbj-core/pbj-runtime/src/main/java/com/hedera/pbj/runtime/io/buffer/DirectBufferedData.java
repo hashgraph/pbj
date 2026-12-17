@@ -524,7 +524,7 @@ final class DirectBufferedData extends BufferedData {
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final byte[] src, final int offset, final int len) {
+    public int writeBytes(@NonNull final byte[] src, final int offset, final int len) {
         Objects.requireNonNull(src);
         validateLen(len);
         checkOffsetToRead(offset, src.length, len);
@@ -532,16 +532,16 @@ final class DirectBufferedData extends BufferedData {
         final int pos = buffer.position();
         UnsafeUtils.putByteArrayToDirectBuffer(buffer, pos, src, offset, len);
         buffer.position(pos + len);
+        return len;
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final ByteBuffer src) {
+    public int writeBytes(@NonNull final ByteBuffer src) {
         if (!src.hasArray()) {
-            super.writeBytes(src);
-            return;
+            return super.writeBytes(src);
         }
         final int len = src.remaining();
         validateCanWrite(len);
@@ -552,6 +552,7 @@ final class DirectBufferedData extends BufferedData {
         UnsafeUtils.putByteArrayToDirectBuffer(buffer, pos, srcArr, srcArrOffset + srcPos, len);
         buffer.position(pos + len);
         src.position(srcPos + len);
+        return len;
     }
 
     /**

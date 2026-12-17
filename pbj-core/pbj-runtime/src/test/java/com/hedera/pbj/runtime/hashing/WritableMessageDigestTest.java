@@ -5,10 +5,13 @@ import static java.nio.ByteOrder.BIG_ENDIAN;
 import static java.nio.ByteOrder.LITTLE_ENDIAN;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import com.hedera.pbj.runtime.io.WritableTestBase;
 import com.hedera.pbj.runtime.io.buffer.BufferedData;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import com.hedera.pbj.runtime.io.buffer.MemoryData;
+import java.lang.foreign.Arena;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.security.MessageDigest;
@@ -119,6 +122,16 @@ public class WritableMessageDigestTest {
         assertArrayEquals(ctrlDigest.digest(), testDigest.digest());
     }
 
+    @Test
+    void writeBytesReturnsNumberOfBytesWritten() {
+        WritableTestBase.forEveryWriteBytes(
+                (expected, write) -> assertDigestOf(WritableTestBase.withLeadingByte((byte) 7, expected), wmd -> {
+                    // The position has to differ from the number of bytes written
+                    wmd.writeByte((byte) 7);
+                    assertEquals(expected.length, write.applyAsLong(wmd));
+                }));
+    }
+
     private static Stream<Arguments> provideByteArrayWithOffsetAndLengthArguments() {
         return provideByteArrays()
                 .map(ba -> Arguments.of(
@@ -166,6 +179,19 @@ public class WritableMessageDigestTest {
         wmd.writeBytes(testBB);
 
         assertArrayEquals(ctrlDigest.digest(), testDigest.digest());
+    }
+
+    @Test
+    void testWriteByteBufferCountsNothingWhenHashingFails() {
+        final ByteBuffer closed;
+        try (Arena arena = Arena.ofConfined()) {
+            closed = arena.allocate(4).asByteBuffer();
+        }
+
+        assertDigestOf(new byte[] {7}, wmd -> {
+            wmd.writeByte((byte) 7);
+            assertThrows(IllegalStateException.class, () -> wmd.writeBytes(closed));
+        });
     }
 
     @ParameterizedTest

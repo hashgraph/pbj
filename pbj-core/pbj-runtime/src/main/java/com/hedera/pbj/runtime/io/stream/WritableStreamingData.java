@@ -162,13 +162,13 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final byte[] src, final int offset, final int length) {
+    public int writeBytes(@NonNull final byte[] src, final int offset, final int length) {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
         }
 
         if (length == 0) {
-            return;
+            return 0;
         }
 
         if (length > remaining()) {
@@ -178,6 +178,7 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
         try {
             out.write(src, offset, length);
             position += length;
+            return length;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -187,7 +188,7 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final byte[] src) {
+    public int writeBytes(@NonNull final byte[] src) {
         if (src.length > remaining()) {
             throw new BufferOverflowException();
         }
@@ -195,6 +196,7 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
         try {
             out.write(src);
             position += src.length;
+            return src.length;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -204,28 +206,28 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final ByteBuffer src) {
+    public int writeBytes(@NonNull final ByteBuffer src) {
         if (!src.hasArray()) {
-            WritableSequentialData.super.writeBytes(src);
-            return;
+            return WritableSequentialData.super.writeBytes(src);
         }
 
-        final long len = src.remaining();
+        final int len = src.remaining();
         if (remaining() < len) {
             throw new BufferOverflowException();
         }
 
         if (len == 0) {
             // Nothing to do
-            return;
+            return 0;
         }
 
         final byte[] srcArr = src.array();
         final int srcPos = src.position();
         try {
-            out.write(srcArr, srcPos, Math.toIntExact(len));
+            out.write(srcArr, srcPos, len);
             position += len;
-            src.position(Math.toIntExact(srcPos + len));
+            src.position(srcPos + len);
+            return len;
         } catch (final IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -235,20 +237,24 @@ public class WritableStreamingData implements WritableSequentialData, Closeable,
      * {@inheritDoc}
      */
     @Override
-    public void writeBytes(@NonNull final RandomAccessData src) {
+    public long writeBytes(@NonNull final RandomAccessData src) {
         final long len = src.length();
         if (remaining() < len) {
             throw new BufferOverflowException();
         }
-        position += src.writeTo(out);
+        final long bytesWritten = src.writeTo(out);
+        position += bytesWritten;
+        return bytesWritten;
     }
 
     @Override
-    public void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length) {
+    public long writeBytes(@NonNull final RandomAccessData src, final long offset, final long length) {
         if (remaining() < length) {
             throw new BufferOverflowException();
         }
-        position += src.writeTo(out, offset, length);
+        final long bytesWritten = src.writeTo(out, offset, length);
+        position += bytesWritten;
+        return bytesWritten;
     }
 
     /**

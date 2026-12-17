@@ -76,11 +76,12 @@ public interface WritableSequentialData extends SequentialData {
      * {@code src.length}.
      *
      * @param src The source array to write
+     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default void writeBytes(@NonNull final byte[] src) throws BufferOverflowException, UncheckedIOException {
-        writeBytes(src, 0, src.length);
+    default int writeBytes(@NonNull final byte[] src) throws BufferOverflowException, UncheckedIOException {
+        return writeBytes(src, 0, src.length);
     }
 
     /**
@@ -92,12 +93,13 @@ public interface WritableSequentialData extends SequentialData {
      *                than {@code src.length}
      * @param length The number of bytes to be read from the given array; must be non-negative and no larger
      *                than {@code src.length - offset}
+     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws IndexOutOfBoundsException If the preconditions on the {@code offset} and {@code length} parameters do
      *          not hold
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default void writeBytes(@NonNull final byte[] src, final int offset, final int length)
+    default int writeBytes(@NonNull final byte[] src, final int offset, final int length)
             throws BufferOverflowException, UncheckedIOException {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
@@ -106,6 +108,7 @@ public interface WritableSequentialData extends SequentialData {
         for (int i = offset; i < (offset + length); i++) {
             writeByte(src[i]);
         }
+        return length;
     }
 
     /**
@@ -115,17 +118,20 @@ public interface WritableSequentialData extends SequentialData {
      *
      * @param src The source {@link ByteBuffer} to write, its {@link #position()} and {@link #limit()} is expected to
      *            be set correctly
+     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default void writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
-        if (remaining() < src.remaining()) {
+    default int writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
+        final int length = src.remaining();
+        if (remaining() < length) {
             throw new BufferOverflowException();
         }
 
         while (src.hasRemaining()) {
             writeByte(src.get());
         }
+        return length;
     }
 
     /**
@@ -134,9 +140,10 @@ public interface WritableSequentialData extends SequentialData {
      * {@code src.length()}.
      *
      * @param src The source random access object to write
+     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
-    default void writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
+    default long writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
         final long len = src.length();
         if (remaining() < len) {
             throw new BufferOverflowException();
@@ -144,6 +151,7 @@ public interface WritableSequentialData extends SequentialData {
         for (long i = 0; i < len; i++) {
             writeByte(src.getByte(i));
         }
+        return len;
     }
 
     /**
@@ -154,9 +162,10 @@ public interface WritableSequentialData extends SequentialData {
      * @param src The source random access object to write
      * @param offset The offset of the first byte in the source object
      * @param length The number of bytes to write
+     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
-    default void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
+    default long writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
             throws BufferOverflowException {
         if (offset < 0) {
             throw new IndexOutOfBoundsException("Negative offset: " + offset);
@@ -173,6 +182,7 @@ public interface WritableSequentialData extends SequentialData {
         for (long i = 0; i < length; i++) {
             writeByte(src.getByte(offset + i));
         }
+        return length;
     }
 
     /**
