@@ -64,8 +64,6 @@ final class AllocationTest {
             Map.entry("SIGNED_TRANSACTION", 136L),
             Map.entry("STATE_CHANGES", 4000L),
             Map.entry("SignedTransaction", 400L),
-            //            Map.entry("TRACE_DATA", 5696L),
-            //            Map.entry("TRANSACTION_OUTPUT", 480L),
             Map.entry("TRACE_DATA", 5752L),
             Map.entry("TRANSACTION_OUTPUT", 488L),
             Map.entry("TRANSACTION_RESULT", 928L));
