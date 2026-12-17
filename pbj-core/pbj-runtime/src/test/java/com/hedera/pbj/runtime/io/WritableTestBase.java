@@ -25,6 +25,7 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -79,6 +80,7 @@ public abstract class WritableTestBase extends SequentialTestBase {
         void write() {
             // Given a sequence
             final var seq = sequence();
+            assertThat(seq.isReadOnly()).isFalse();
             final var bytes = "Hello, world!".getBytes(StandardCharsets.UTF_8);
             // When we write each byte, then the position is updated
             for (byte testByte : bytes) {
@@ -148,6 +150,19 @@ public abstract class WritableTestBase extends SequentialTestBase {
     @Nested
     @DisplayName("writeBytes()")
     final class WriteBytesTest {
+        private static final byte[] SRC = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+
+        private final List<RandomAccessData> randomAccessSrcs =
+                List.of(BufferedData.wrap(SRC), MemoryData.wrap(SRC), Bytes.wrap(SRC));
+
+        /** Moves past the limit to see all the memory, as extractWrittenBytes() stops at the position. */
+        private void assertNothingWritten(final WritableSequentialData seq, final int position) {
+            assertThat(seq.position()).isEqualTo(position);
+            seq.limit(20);
+            seq.skip(20 - position);
+            assertThat(extractWrittenBytes(seq)).isEqualTo(new byte[20]);
+        }
+
         @Test
         @DisplayName("Writing bytes with a null src throws NullPointerException")
         void readNullSrcThrows() {
@@ -181,6 +196,7 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // When we try to write bytes using a null InputStream, then we get a NullPointerException
             //noinspection DataFlowIssue
             assertThatThrownBy(() -> seq.writeBytes(null, 10)).isInstanceOf(NullPointerException.class);
+            assertNothingWritten(seq, 0);
         }
 
         @Test
@@ -192,6 +208,12 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // IndexOutOfBoundsException
             assertThatThrownBy(() -> seq.writeBytes(new byte[10], -1, 10))
                     .isInstanceOf(IndexOutOfBoundsException.class);
+            for (final var src : randomAccessSrcs) {
+                assertThatThrownBy(() -> seq.writeBytes(src, -1, 2)).isInstanceOf(RuntimeException.class);
+            }
+            final var slice = Bytes.wrap(SRC, 1, 9);
+            assertThatThrownBy(() -> slice.writeTo(seq, -1, 2)).isInstanceOf(RuntimeException.class);
+            assertNothingWritten(seq, 0);
         }
 
         @Test
@@ -205,8 +227,12 @@ public abstract class WritableTestBase extends SequentialTestBase {
                     .isInstanceOf(IndexOutOfBoundsException.class);
             // When we try to write bytes using a byte array with an offset + length that is too large,
             // then we get either an IndexOutOfBoundsException or an BufferUnderflowException
-            assertThatThrownBy(() -> seq.writeBytes(new byte[10], 9, 2))
+            assertThatThrownBy(() -> seq.writeBytes(SRC, 9, 2))
                     .isInstanceOfAny(IndexOutOfBoundsException.class, BufferUnderflowException.class);
+            for (final var src : randomAccessSrcs) {
+                assertThatThrownBy(() -> seq.writeBytes(src, 9, 2)).isInstanceOf(RuntimeException.class);
+            }
+            assertNothingWritten(seq, 0);
         }
 
         @Test
@@ -221,6 +247,40 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // IllegalArgumentException
             final var stream = new ByteArrayInputStream(new byte[10]);
             assertThatThrownBy(() -> seq.writeBytes(stream, -1)).isInstanceOf(IllegalArgumentException.class);
+            assertThat(stream.available()).isEqualTo(10);
+            for (final var src : randomAccessSrcs) {
+                assertThatThrownBy(() -> seq.writeBytes(src, 0, -1)).isInstanceOf(RuntimeException.class);
+            }
+            assertNothingWritten(seq, 0);
+        }
+
+        @Test
+        @DisplayName("Writing more bytes than there is room for changes nothing")
+        void tooLittleRoomThrows() {
+            // Given a sequence with room for 8 bytes, where a check that forgets the position finds room for 12
+            final var seq = sequence();
+            seq.limit(12);
+            seq.skip(4);
+
+            // When we try to write 9 or 10 bytes, then we get a BufferOverflowException
+            assertThatThrownBy(() -> seq.writeBytes(SRC)).isInstanceOf(BufferOverflowException.class);
+            assertThatThrownBy(() -> seq.writeBytes(SRC, 1, 9)).isInstanceOf(BufferOverflowException.class);
+            final var direct = ByteBuffer.allocateDirect(10).put(SRC);
+            for (final var src : List.of(ByteBuffer.wrap(SRC), direct)) {
+                src.position(1);
+                assertThatThrownBy(() -> seq.writeBytes(src)).isInstanceOf(BufferOverflowException.class);
+                assertThat(src.position()).isEqualTo(1);
+                assertThat(src.limit()).isEqualTo(10);
+            }
+            for (final var src : randomAccessSrcs) {
+                assertThatThrownBy(() -> seq.writeBytes(src)).isInstanceOf(BufferOverflowException.class);
+                assertThatThrownBy(() -> seq.writeBytes(src, 1, 9)).isInstanceOf(BufferOverflowException.class);
+            }
+            final var bytes = Bytes.wrap(SRC);
+            assertThatThrownBy(() -> bytes.writeTo(seq)).isInstanceOf(BufferOverflowException.class);
+            assertThatThrownBy(() -> bytes.writeTo(seq, 1, 9)).isInstanceOf(BufferOverflowException.class);
+            assertThat(seq.limit()).isEqualTo(12);
+            assertNothingWritten(seq, 4);
         }
 
         @Test
@@ -438,6 +498,7 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // Then the sequence received those bytes and the position is updated
             assertThat(extractWrittenBytes(seq)).isEqualTo(new byte[] {3, 4, 5});
             assertThat(seq.position()).isEqualTo(pos + 3);
+            assertThat(src.position()).isEqualTo(5);
         }
 
         @Test
@@ -561,6 +622,7 @@ public abstract class WritableTestBase extends SequentialTestBase {
             seq.writeBytes(src);
             assertThat(extractWrittenBytes(seq)).isEqualTo(new byte[] {3, 4, 5, 6, 7});
             assertThat(seq.position()).isEqualTo(pos + 5);
+            assertThat(src.position()).isEqualTo(7);
         }
 
         @Test
@@ -576,6 +638,7 @@ public abstract class WritableTestBase extends SequentialTestBase {
             seq.writeBytes(src);
             assertThat(extractWrittenBytes(seq)).isEqualTo(new byte[] {1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
             assertThat(seq.position()).isEqualTo(pos + 10);
+            assertThat(src.position()).isEqualTo(10);
         }
 
         @Test

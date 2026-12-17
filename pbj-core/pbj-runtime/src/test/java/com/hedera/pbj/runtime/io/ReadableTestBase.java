@@ -16,6 +16,7 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
+import java.util.List;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -155,6 +156,12 @@ public abstract class ReadableTestBase extends SequentialTestBase {
     @Nested
     @DisplayName("readBytes()")
     final class ReadBytesTest {
+        /** Reads the whole sequence, as a byte that a failed call took would be missing. */
+        private void assertNothingRead(final ReadableSequentialData seq) {
+            assertThat(seq.position()).isZero();
+            assertThat(seq.readBytes(TEST_BYTES.length).toByteArray()).isEqualTo(TEST_BYTES);
+        }
+
         @Test
         @DisplayName("Reading bytes with a null dst throws NullPointerException")
         void readNullDstThrows() {
@@ -174,6 +181,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes using a null BufferedData, then we get a NullPointerException
             //noinspection DataFlowIssue
             assertThatThrownBy(() -> seq.readBytes((BufferedData) null)).isInstanceOf(NullPointerException.class);
+            assertNothingRead(seq);
         }
 
         @Test
@@ -184,6 +192,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes using a byte array with a negative offset, then we get an
             // IndexOutOfBoundsException
             assertThatThrownBy(() -> seq.readBytes(new byte[10], -1, 10)).isInstanceOf(IndexOutOfBoundsException.class);
+            assertNothingRead(seq);
         }
 
         @Test
@@ -196,8 +205,11 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             assertThatThrownBy(() -> seq.readBytes(new byte[10], 11, 10)).isInstanceOf(IndexOutOfBoundsException.class);
             // When we try to read bytes using a byte array with an offset + maxLength that is too large,
             // then we get an IndexOutOfBoundsException
-            assertThatThrownBy(() -> seq.readBytes(new byte[10], 9, 2))
+            final var dst = new byte[10];
+            assertThatThrownBy(() -> seq.readBytes(dst, 9, 2))
                     .isInstanceOfAny(IndexOutOfBoundsException.class, BufferOverflowException.class);
+            assertThat(dst).containsOnly(0);
+            assertNothingRead(seq);
         }
 
         @Test
@@ -209,6 +221,36 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // IllegalArgumentException
             assertThatThrownBy(() -> seq.readBytes(new byte[10], 0, -1)).isInstanceOf(IllegalArgumentException.class);
             assertThatThrownBy(() -> seq.readBytes(-1)).isInstanceOf(IllegalArgumentException.class);
+            assertNothingRead(seq);
+        }
+
+        @Test
+        @DisplayName("Reading bytes into a read-only dst throws and changes nothing")
+        void readOnlyDstThrows() {
+            // Given a dst that the sequence can fill, and one that has more room than the sequence has bytes
+            for (final int room : new int[] {1, TEST_BYTES.length + 4}) {
+                for (final var memory : List.of(ByteBuffer.allocate(40), ByteBuffer.allocateDirect(40))) {
+                    final var seq = sequence(TEST_BYTES);
+                    seq.limit(TEST_BYTES.length - 1);
+                    seq.skip(1);
+                    final var buffer = memory.asReadOnlyBuffer();
+                    buffer.position(1).mark().position(2).limit(2 + room);
+                    final var data = BufferedData.wrap(buffer.duplicate());
+
+                    // When we try to read bytes into it, then we get an exception, and nothing has changed
+                    assertThatThrownBy(() -> seq.readBytes(buffer)).isInstanceOf(RuntimeException.class);
+                    assertThat(buffer.position()).isEqualTo(2);
+                    assertThat(buffer.limit()).isEqualTo(2 + room);
+                    assertThat(buffer.reset().position()).isEqualTo(1);
+                    assertThatThrownBy(() -> seq.readBytes(data)).isInstanceOf(RuntimeException.class);
+                    assertThat(data.position()).isEqualTo(2);
+                    assertThat(data.limit()).isEqualTo(2 + room);
+                    assertThat(seq.position()).isEqualTo(1);
+                    assertThat(seq.limit()).isEqualTo(TEST_BYTES.length - 1);
+                    assertThat(seq.readBytes(TEST_BYTES.length - 2).toByteArray())
+                            .isEqualTo(Arrays.copyOfRange(TEST_BYTES, 1, TEST_BYTES.length - 1));
+                }
+            }
         }
 
         @Test
@@ -217,6 +259,11 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // Given an empty sequence
             final var seq = emptySequence();
             final var pos = seq.position();
+
+            // When we try to read bytes into a read-only dst, then we get nothing read
+            final var readOnly = ByteBuffer.allocate(10).asReadOnlyBuffer();
+            assertThat(seq.readBytes(BufferedData.wrap(readOnly.duplicate()))).isZero();
+            assertThat(seq.readBytes(readOnly)).isZero();
 
             // When we try to read bytes using a byte array, then we get nothing read
             assertThat(seq.readBytes(new byte[10])).isZero();
@@ -293,6 +340,12 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             assertThatThrownBy(() -> seq.readBytes(1)).isInstanceOf(BufferUnderflowException.class);
             assertThatThrownBy(() -> seq.readBytes(5)).isInstanceOf(BufferUnderflowException.class);
             assertThatThrownBy(() -> seq.readBytes(10)).isInstanceOf(BufferUnderflowException.class);
+
+            // And when some of the bytes are there, but not all, then none is read
+            final var tooShort = sequence(TEST_BYTES);
+            tooShort.limit(5);
+            assertThatThrownBy(() -> tooShort.readBytes(6)).isInstanceOf(BufferUnderflowException.class);
+            assertThat(tooShort.readBytes(5).toByteArray()).isEqualTo(Arrays.copyOf(TEST_BYTES, 5));
         }
 
         @Test
@@ -333,6 +386,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes into the dst, then the position does not change,
             // and the destination buffer is empty
             assertThat(seq.readBytes(dst)).isZero();
+            assertThat(seq.readBytes(dst.asReadOnlyBuffer())).isZero();
             assertThat(seq.position()).isEqualTo(pos);
             assertThat(dst.position()).isZero();
         }
@@ -343,10 +397,12 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // Given a sequence of bytes and an empty destination BufferedData
             final var seq = sequence(TEST_BYTES);
             final var dst = BufferedData.allocate(0);
+            final var readOnly = BufferedData.wrap(ByteBuffer.allocate(0).asReadOnlyBuffer());
             final var pos = seq.position();
             // When we try to read bytes into the dst, then the position does not change,
             // and the destination buffer is empty
             assertThat(seq.readBytes(dst)).isZero();
+            assertThat(seq.readBytes(readOnly)).isZero();
             assertThat(seq.position()).isEqualTo(pos);
             assertThat(dst.position()).isZero();
         }

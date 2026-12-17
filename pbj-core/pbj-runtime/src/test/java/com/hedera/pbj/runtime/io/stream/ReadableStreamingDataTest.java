@@ -21,10 +21,12 @@ import java.io.UncheckedIOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -286,6 +288,32 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
         BufferedData buffer = BufferedData.allocate(8);
 
         assertEquals(4, stream.readBytes(buffer), "Unexpected number of bytes read");
+    }
+
+    @Test
+    void incompleteStreamToSmallByteArray() {
+        final var inputStream = new ByteArrayInputStream(new byte[] {1, 2, 3});
+        final var stream = new TestReadeableSequentialData(new ReadableStreamingData(inputStream));
+        final var dst = new byte[4];
+
+        // The stream doesn't know how many bytes it has, so all five must fit the array
+        assertThrows(IndexOutOfBoundsException.class, () -> stream.readBytes(dst, 0, 5));
+        assertEquals(0, stream.position());
+        // With a limit, only the bytes that are left must fit
+        stream.limit(3);
+        assertEquals(3, stream.readBytes(dst, 0, 5), "Unexpected number of bytes read");
+    }
+
+    @Test
+    @DisplayName("A read-only dst throws at the end of a stream, as the stream doesn't know yet that it is at its end")
+    void readOnlyDstAtTheEndOfTheStream() {
+        final var stream = new ReadableStreamingData(new ByteArrayInputStream(new byte[0]));
+        final var buffer = ByteBuffer.allocate(4).asReadOnlyBuffer();
+        final var data = BufferedData.wrap(buffer);
+        for (final var seq : List.of(stream, new TestReadeableSequentialData(stream))) {
+            assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(buffer));
+            assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(data));
+        }
     }
 
     @Test

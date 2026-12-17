@@ -23,6 +23,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
@@ -36,7 +37,16 @@ public class WritableStreamingDataTest extends WritableTestBase {
     @NonNull
     @Override
     protected WritableStreamingData sequence() {
-        return new WritableStreamingData(out = new ByteArrayOutputStream());
+        // Not every stream checks the range before it writes the first byte, and this one doesn't
+        return new WritableStreamingData(
+                out = new ByteArrayOutputStream() {
+                    @Override
+                    public void write(@NonNull final byte[] src, final int offset, final int length) {
+                        for (int i = offset; i < offset + length; i++) {
+                            write(src[i]);
+                        }
+                    }
+                });
     }
 
     @NonNull
@@ -140,5 +150,25 @@ public class WritableStreamingDataTest extends WritableTestBase {
         verifyNoMoreInteractions(data, out);
 
         assertEquals(10L, seq.position());
+    }
+
+    @Test
+    @DisplayName("The source ByteBuffer keeps its position when the stream fails in the middle of a copy")
+    void failedWriteKeepsTheSourceByteBuffer() {
+        final var seq = new WritableStreamingData(new OutputStream() {
+            private int written;
+
+            @Override
+            public void write(final int b) throws IOException {
+                if (written++ == 2) {
+                    throw new IOException("No more bytes");
+                }
+            }
+        });
+        final var src = ByteBuffer.allocateDirect(6).position(1);
+        assertThatThrownBy(() -> seq.writeBytes(src)).isInstanceOf(UncheckedIOException.class);
+        assertThat(seq.position()).isEqualTo(2);
+        assertThat(src.position()).isEqualTo(1);
+        assertThat(src.limit()).isEqualTo(6);
     }
 }
