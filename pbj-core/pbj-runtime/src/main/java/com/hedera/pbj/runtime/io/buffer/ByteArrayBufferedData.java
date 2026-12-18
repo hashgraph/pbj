@@ -132,6 +132,7 @@ final class ByteArrayBufferedData extends BufferedData {
         final int dstArrOffset = dst.arrayOffset();
         System.arraycopy(
                 array, Math.toIntExact(arrayOffset + offset), dstArr, dstArrOffset + dstPos, Math.toIntExact(len));
+        dst.position(dstPos + Math.toIntExact(len));
         return len;
     }
 

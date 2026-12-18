@@ -111,12 +111,12 @@ public interface WritableSequentialData extends SequentialData {
 
     /**
      * This method writes the entire content of the given {@link ByteBuffer}, all bytes between its current
-     * {@link ByteBuffer#position()} and {@link ByteBuffer#limit()}. The {@link #position()} of this sequence and the
-     * {@link ByteBuffer#position()} of the given buffer are then incremented by the number of bytes written, which is
-     * {@code src.remaining()} before the call.
+     * {@link ByteBuffer#position()} and {@link ByteBuffer#limit()}. The buffer's position and the {@link #position()}
+     * of this sequence will both be incremented by the number of bytes written, which is {@code src.remaining()}
+     * before the call.
      *
      * @param src The source {@link ByteBuffer} to write, its {@link ByteBuffer#position()} and
-     *            {@link ByteBuffer#limit()} is expected to be set correctly
+     *            {@link ByteBuffer#limit()} are expected to be set correctly
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws UncheckedIOException if an I/O error occurs
      */
