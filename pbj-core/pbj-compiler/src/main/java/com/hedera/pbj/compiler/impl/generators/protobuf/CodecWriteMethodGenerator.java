@@ -58,9 +58,9 @@ final class CodecWriteMethodGenerator {
             public static void writeTo(@NonNull final $modelClass data, @NonNull final WritableSequentialData out)
                     throws IOException {
             $fieldWriteLines
-                final List<UnknownField> unknownFields = data.getUnknownFields();
-                for (int i = 0; i < unknownFields.size(); i++) {
-                    final UnknownField uf = unknownFields.get(i);
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     out.writeVarInt(tag, false);
                     uf.bytes().writeTo(out);
