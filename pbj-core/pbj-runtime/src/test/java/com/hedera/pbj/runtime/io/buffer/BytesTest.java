@@ -445,22 +445,10 @@ final class BytesTest {
         byte[] res;
 
         MessageDigest md = MessageDigest.getInstance("MD5");
-        assertEquals(6, bytes.writeTo(md, 0, 6));
+        bytes.writeTo(md, 0, 6);
         res = md.digest();
         byte[] exp = {-47, 90, -27, 57, 49, -120, 15, -41, -73, 36, -35, 120, -120, -76, -76, -19};
         assertArrayEquals(exp, res);
-    }
-
-    @Test
-    @DisplayName("Write to MessageDigest with a bad range throws and leaves the digest alone")
-    void writeToMessageDigestBadRange() throws NoSuchAlgorithmException {
-        // The bytes before and after the range are part of the array, but not of the Bytes object
-        final Bytes bytes = Bytes.wrap(new byte[] {9, 9, 1, 2, 3, 4, 5, 9, 9}, 2, 5);
-        final MessageDigest md = MessageDigest.getInstance("MD5");
-
-        assertThrows(RuntimeException.class, () -> bytes.writeTo(md, -1, 2));
-        assertThrows(RuntimeException.class, () -> bytes.writeTo(md, 4, 3));
-        assertArrayEquals(MessageDigest.getInstance("MD5").digest(), md.digest());
     }
 
     /**

@@ -25,9 +25,6 @@ import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
-import java.util.List;
-import java.util.function.BiConsumer;
-import java.util.function.ToLongFunction;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -53,45 +50,6 @@ public abstract class WritableTestBase extends SequentialTestBase {
 
     @NonNull
     protected abstract byte[] extractWrittenBytes(@NonNull WritableSequentialData seq);
-
-    /**
-     * Passes every {@code writeBytes} method with every kind of source to the given check, together with the bytes that
-     * the call has to write.
-     */
-    public static void forEveryWriteBytes(
-            @NonNull final BiConsumer<byte[], ToLongFunction<WritableSequentialData>> check) {
-        final byte[] array = {9, 1, 2, 3, 9};
-        final byte[] part = {1, 2, 3};
-        final byte[] nothing = {};
-        final ByteBuffer direct =
-                ByteBuffer.allocateDirect(array.length).put(array).flip();
-
-        check.accept(part, seq -> seq.writeBytes(part));
-        check.accept(part, seq -> seq.writeBytes(array, 1, 3));
-        check.accept(part, seq -> seq.writeBytes(ByteBuffer.wrap(array, 1, 3)));
-        check.accept(part, seq -> seq.writeBytes(ByteBuffer.wrap(array, 1, 3).asReadOnlyBuffer()));
-        check.accept(part, seq -> seq.writeBytes(direct.slice(1, 3)));
-        for (final RandomAccessData src : List.of(
-                Bytes.wrap(array),
-                BufferedData.wrap(array),
-                BufferedData.wrap(direct),
-                MemoryData.wrap(array),
-                MemoryData.wrap(direct))) {
-            check.accept(array, seq -> seq.writeBytes(src));
-            check.accept(part, seq -> seq.writeBytes(src, 1, 3));
-            check.accept(nothing, seq -> seq.writeBytes(src, 1, 0));
-        }
-        check.accept(nothing, seq -> seq.writeBytes(nothing));
-        check.accept(nothing, seq -> seq.writeBytes(array, 1, 0));
-        check.accept(nothing, seq -> seq.writeBytes(ByteBuffer.allocate(0)));
-        check.accept(nothing, seq -> seq.writeBytes(ByteBuffer.allocateDirect(0)));
-        check.accept(nothing, seq -> seq.writeBytes(Bytes.EMPTY));
-    }
-
-    /** Returns the given byte followed by the given array. */
-    public static byte[] withLeadingByte(final byte first, @NonNull final byte[] rest) {
-        return ByteBuffer.allocate(1 + rest.length).put(first).put(rest).array();
-    }
 
     @Nested
     @DisplayName("writeByte()")
@@ -263,24 +221,6 @@ public abstract class WritableTestBase extends SequentialTestBase {
             // IllegalArgumentException
             final var stream = new ByteArrayInputStream(new byte[10]);
             assertThatThrownBy(() -> seq.writeBytes(stream, -1)).isInstanceOf(IllegalArgumentException.class);
-        }
-
-        @Test
-        @DisplayName("Every writeBytes() returns the number of bytes written")
-        void returnsNumberOfBytesWritten() {
-            forEveryWriteBytes(this::assertWrites);
-        }
-
-        private void assertWrites(final byte[] expected, final ToLongFunction<WritableSequentialData> write) {
-            // Given a sequence that already has a byte, so that the position differs from the number of bytes written
-            final var seq = sequence();
-            seq.writeByte((byte) 7);
-            final var pos = seq.position();
-            // When we write to it, then we get back the number of bytes written,
-            assertThat(write.applyAsLong(seq)).isEqualTo(expected.length);
-            // and the position moved by the same number, and the bytes were written
-            assertThat(seq.position()).isEqualTo(pos + expected.length);
-            assertThat(extractWrittenBytes(seq)).isEqualTo(withLeadingByte((byte) 7, expected));
         }
 
         @Test

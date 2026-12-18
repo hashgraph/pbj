@@ -88,41 +88,33 @@ public class WritableMessageDigest implements WritableSequentialData {
     }
 
     @Override
-    public int writeBytes(@NonNull byte[] src) throws BufferOverflowException, UncheckedIOException {
+    public void writeBytes(@NonNull byte[] src) throws BufferOverflowException, UncheckedIOException {
         digest.update(src);
         position += src.length;
-        return src.length;
     }
 
     @Override
-    public int writeBytes(@NonNull byte[] src, int offset, int length)
+    public void writeBytes(@NonNull byte[] src, int offset, int length)
             throws BufferOverflowException, UncheckedIOException {
         digest.update(src, offset, length);
         position += length;
-        return length;
     }
 
     @Override
-    public int writeBytes(@NonNull ByteBuffer src) throws BufferOverflowException {
-        final int length = src.remaining();
+    public void writeBytes(@NonNull ByteBuffer src) throws BufferOverflowException {
+        position += src.remaining();
         digest.update(src);
-        position += length;
-        return length;
     }
 
     @Override
-    public long writeBytes(@NonNull RandomAccessData src) throws BufferOverflowException {
-        final long bytesWritten = src.writeTo(digest);
-        position += bytesWritten;
-        return bytesWritten;
+    public void writeBytes(@NonNull RandomAccessData src) throws BufferOverflowException {
+        position += src.writeTo(digest);
     }
 
     @Override
-    public long writeBytes(@NonNull RandomAccessData src, final long offset, final long length)
+    public void writeBytes(@NonNull RandomAccessData src, final long offset, final long length)
             throws BufferOverflowException {
-        final long bytesWritten = src.writeTo(digest, offset, length);
-        position += bytesWritten;
-        return bytesWritten;
+        position += src.writeTo(digest, offset, length);
     }
 
     @Override

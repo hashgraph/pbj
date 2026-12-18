@@ -649,33 +649,32 @@ final class ByteArrayBufferedData extends BufferedData {
 
     /** {@inheritDoc} */
     @Override
-    public int writeBytes(@NonNull final byte[] src, final int offset, final int len) {
+    public void writeBytes(@NonNull final byte[] src, final int offset, final int len) {
         validateLen(len);
         validateCanWrite(len);
         final int pos = buffer.position();
         System.arraycopy(src, offset, array, arrayOffset + pos, len);
         buffer.position(pos + len);
-        return len;
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public int writeBytes(@NonNull final ByteBuffer src) {
+    public void writeBytes(@NonNull final ByteBuffer src) {
         if (!src.hasArray()) {
-            return super.writeBytes(src);
+            super.writeBytes(src);
+            return;
         }
-        final int len = src.remaining();
+        final long len = src.remaining();
         validateCanWrite(len);
         final int pos = buffer.position();
         final byte[] srcArr = src.array();
         final int srcArrOffset = src.arrayOffset();
         final int srcPos = src.position();
-        System.arraycopy(srcArr, srcArrOffset + srcPos, array, arrayOffset + pos, len);
-        src.position(srcPos + len);
-        buffer.position(pos + len);
-        return len;
+        System.arraycopy(srcArr, srcArrOffset + srcPos, array, arrayOffset + pos, Math.toIntExact(len));
+        src.position(Math.toIntExact(srcPos + len));
+        buffer.position(Math.toIntExact(pos + len));
     }
 
     /**

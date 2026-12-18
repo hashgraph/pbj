@@ -795,41 +795,37 @@ public sealed class BufferedData
      * {@inheritDoc}
      */
     @Override
-    public int writeBytes(@NonNull final byte[] src) {
+    public void writeBytes(@NonNull final byte[] src) {
         buffer.put(src);
-        return src.length;
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public int writeBytes(@NonNull final byte[] src, final int offset, final int length) {
+    public void writeBytes(@NonNull final byte[] src, final int offset, final int length) {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
         }
         buffer.put(src, offset, length);
-        return length;
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public int writeBytes(@NonNull final ByteBuffer src) {
-        final int length = src.remaining();
-        if ((limit() - position()) < length) {
+    public void writeBytes(@NonNull final ByteBuffer src) {
+        if ((limit() - position()) < src.remaining()) {
             throw new BufferOverflowException();
         }
         buffer.put(src);
-        return length;
     }
 
     /**
      * {@inheritDoc}
      */
     @Override
-    public long writeBytes(@NonNull final RandomAccessData src) {
+    public void writeBytes(@NonNull final RandomAccessData src) {
         if (remaining() < src.length()) {
             throw new BufferOverflowException();
         }
@@ -837,11 +833,10 @@ public sealed class BufferedData
         final long bytesWritten = src.writeTo(this, position);
         assert bytesWritten == src.length();
         position(position + bytesWritten);
-        return bytesWritten;
     }
 
     @Override
-    public long writeBytes(@NonNull final RandomAccessData src, final long offset, final long length) {
+    public void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length) {
         if (remaining() < length) {
             throw new BufferOverflowException();
         }
@@ -849,7 +844,6 @@ public sealed class BufferedData
         final long bytesWritten = src.writeTo(this, position, offset, length);
         assert bytesWritten == length;
         position(position + bytesWritten);
-        return bytesWritten;
     }
 
     /**

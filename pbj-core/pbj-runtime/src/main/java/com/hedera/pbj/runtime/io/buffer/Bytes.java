@@ -376,7 +376,6 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
      * The destination object may receive a direct reference to the underlying byte array, and it MUST NOT modify it.
      *
      * @param dst The writable sequential object to write to
-     * @return The number of bytes written
      */
     public long writeTo(@NonNull final WritableSequentialData dst) {
         dst.writeBytes(buffer, start, length);
@@ -391,7 +390,6 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
      * @param dst The writable sequential object to write to
      * @param offset The offset from the start of this {@link Bytes} object to get the bytes from
      * @param length The number of bytes to write
-     * @return The number of bytes written
      */
     public long writeTo(@NonNull final WritableSequentialData dst, final long offset, final long length) {
         validateOffsetLength(offset, length);
@@ -437,16 +435,24 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
         return length;
     }
 
-    /**
-     * {@inheritDoc}
-     *
-     * <p>The destination object may receive a direct reference to the underlying byte array, and it MUST NOT modify it.
-     */
     @Override
     public long writeTo(@NonNull final MessageDigest digest, final long offset, final long length) {
         validateOffsetLength(offset, length);
         digest.update(buffer, calculateOffset(offset), Math.toIntExact(length));
         return length;
+    }
+
+    /**
+     * A helper method for efficient copy of our data into an MessageDigest without creating a defensive copy
+     * of the data. The implementation relies on a well-behaved MessageDigest that doesn't modify the buffer data.
+     * The destination object may receive a direct reference to the underlying byte array, and it MUST NOT modify it.
+     *
+     * @param digest the MessageDigest to copy into
+     * @param offset The offset from the start of this {@link Bytes} object to get the bytes from.
+     * @param length The number of bytes to extract.
+     */
+    public void writeTo(@NonNull final MessageDigest digest, final int offset, final int length) {
+        digest.update(buffer, Math.toIntExact(start + offset), length);
     }
 
     /**

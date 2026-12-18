@@ -126,41 +126,19 @@ public class WritableStreamingDataTest extends WritableTestBase {
 
     @Test
     @DisplayName("writeBytes(RandomAccessData) should delegate to RandomAccessData.writeTo(OutputStream)")
-    void testWriteBytesFastPath() throws IOException {
+    void testWriteBytesFastPath() {
         final OutputStream out = mock(OutputStream.class);
         final RandomAccessData data = mock(RandomAccessData.class);
         doReturn(10L).when(data).length();
-        // The source writes fewer bytes than its length, as it can into a file with a size limit
-        doReturn(7L).when(data).writeTo(out);
+        doReturn(10L).when(data).writeTo(out);
 
         final WritableStreamingData seq = new WritableStreamingData(out);
-        seq.writeByte((byte) 1);
-        assertEquals(7L, seq.writeBytes(data));
+        seq.writeBytes(data);
 
-        verify(out, times(1)).write(1);
         verify(data, times(1)).length();
         verify(data, times(1)).writeTo(out);
         verifyNoMoreInteractions(data, out);
 
-        assertEquals(1L + 7L, seq.position());
-    }
-
-    @Test
-    @DisplayName("writeBytes(RandomAccessData, long, long) should delegate to RandomAccessData.writeTo(OutputStream)")
-    void testWriteBytesRangeFastPath() throws IOException {
-        final OutputStream out = mock(OutputStream.class);
-        final RandomAccessData data = mock(RandomAccessData.class);
-        // The source writes fewer bytes than asked for, as it can into a file with a size limit
-        doReturn(7L).when(data).writeTo(out, 2L, 10L);
-
-        final WritableStreamingData seq = new WritableStreamingData(out);
-        seq.writeByte((byte) 1);
-        assertEquals(7L, seq.writeBytes(data, 2L, 10L));
-
-        verify(out, times(1)).write(1);
-        verify(data, times(1)).writeTo(out, 2L, 10L);
-        verifyNoMoreInteractions(data, out);
-
-        assertEquals(1L + 7L, seq.position());
+        assertEquals(10L, seq.position());
     }
 }

@@ -20,7 +20,7 @@ import java.util.Objects;
 public interface WritableSequentialData extends SequentialData {
 
     /**
-     * Writes the given byte at the current {@link #position()}, and then increments the {@link #position()}.
+     * Writes the given byte at the current {@link #position()}, and then increments the {@link #position()} by one.
      *
      * @param b The byte to be written
      * @throws BufferOverflowException If this buffer's current {@link #position()} is not smaller than its
@@ -39,7 +39,7 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Writes three bytes. Some implementations may implement this method more efficiently than two
+     * Writes three bytes. Some implementations may implement this method more efficiently than three
      * calls to {@link #writeByte(byte)} or a call to {@link #writeBytes(byte[])}.
      */
     default void writeByte3(byte b1, byte b2, byte b3) {
@@ -49,7 +49,7 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Writes grou bytes. Some implementations may implement this method more efficiently than two
+     * Writes four bytes. Some implementations may implement this method more efficiently than four
      * calls to {@link #writeByte(byte)} or a call to {@link #writeBytes(byte[])}.
      */
     default void writeByte4(byte b1, byte b2, byte b3, byte b4) {
@@ -60,7 +60,8 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Writes the given unsigned byte at the current {@link #position()}, and then increments the {@link #position()}.
+     * Writes the given unsigned byte at the current {@link #position()}, and then increments the {@link #position()}
+     * by one.
      *
      * @param b The unsigned byte as an integer to be written Only the low 8 bits of the integer are used.
      * @throws BufferOverflowException If this buffer's current {@link #position()} is not smaller than its
@@ -76,12 +77,11 @@ public interface WritableSequentialData extends SequentialData {
      * {@code src.length}.
      *
      * @param src The source array to write
-     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default int writeBytes(@NonNull final byte[] src) throws BufferOverflowException, UncheckedIOException {
-        return writeBytes(src, 0, src.length);
+    default void writeBytes(@NonNull final byte[] src) throws BufferOverflowException, UncheckedIOException {
+        writeBytes(src, 0, src.length);
     }
 
     /**
@@ -93,13 +93,12 @@ public interface WritableSequentialData extends SequentialData {
      *                than {@code src.length}
      * @param length The number of bytes to be read from the given array; must be non-negative and no larger
      *                than {@code src.length - offset}
-     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws IndexOutOfBoundsException If the preconditions on the {@code offset} and {@code length} parameters do
      *          not hold
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default int writeBytes(@NonNull final byte[] src, final int offset, final int length)
+    default void writeBytes(@NonNull final byte[] src, final int offset, final int length)
             throws BufferOverflowException, UncheckedIOException {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
@@ -108,42 +107,37 @@ public interface WritableSequentialData extends SequentialData {
         for (int i = offset; i < (offset + length); i++) {
             writeByte(src[i]);
         }
-        return length;
     }
 
     /**
      * This method writes the entire content of the given {@link ByteBuffer}, all bytes between its current
-     * {@link #position()} and {@link #limit()}. The {@link #position()} of this sequence is then incremented by number
-     * of written bytes.
+     * {@link ByteBuffer#position()} and {@link ByteBuffer#limit()}. The {@link #position()} of this sequence and the
+     * {@link ByteBuffer#position()} of the given buffer are then incremented by the number of bytes written, which is
+     * {@code src.remaining()} before the call.
      *
-     * @param src The source {@link ByteBuffer} to write, its {@link #position()} and {@link #limit()} is expected to
-     *            be set correctly
-     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
+     * @param src The source {@link ByteBuffer} to write, its {@link ByteBuffer#position()} and
+     *            {@link ByteBuffer#limit()} is expected to be set correctly
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      * @throws UncheckedIOException if an I/O error occurs
      */
-    default int writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
-        final int length = src.remaining();
-        if (remaining() < length) {
+    default void writeBytes(@NonNull final ByteBuffer src) throws BufferOverflowException, UncheckedIOException {
+        if (remaining() < src.remaining()) {
             throw new BufferOverflowException();
         }
 
         while (src.hasRemaining()) {
             writeByte(src.get());
         }
-        return length;
     }
 
     /**
      * This method writes the entire content of the given random access object. The
-     * {@link #position()} is then incremented by the number of bytes written, usually
-     * {@code src.length()}.
+     * {@link #position()} is then incremented by {@code src.length()}.
      *
      * @param src The source random access object to write
-     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
-    default long writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
+    default void writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
         final long len = src.length();
         if (remaining() < len) {
             throw new BufferOverflowException();
@@ -151,21 +145,19 @@ public interface WritableSequentialData extends SequentialData {
         for (long i = 0; i < len; i++) {
             writeByte(src.getByte(i));
         }
-        return len;
     }
 
     /**
      * This method writes the given random access object. Bytes starting from the specified
      * offset and up to offset + length are written. The {@link #position()} is then incremented
-     * by the number of bytes written, usually src length.
+     * by {@code length}.
      *
      * @param src The source random access object to write
      * @param offset The offset of the first byte in the source object
      * @param length The number of bytes to write
-     * @return The number of bytes written, which is also how far the {@link #position()} of this sequence moves
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
-    default long writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
+    default void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
             throws BufferOverflowException {
         if (offset < 0) {
             throw new IndexOutOfBoundsException("Negative offset: " + offset);
@@ -182,7 +174,6 @@ public interface WritableSequentialData extends SequentialData {
         for (long i = 0; i < length; i++) {
             writeByte(src.getByte(offset + i));
         }
-        return length;
     }
 
     /**
@@ -195,9 +186,9 @@ public interface WritableSequentialData extends SequentialData {
      * @param src The source {@link java.io.InputStream} to read bytes from
      * @param maxLength The maximum number of bytes to read from the {@link java.io.InputStream}. If the
      *            stream does not have this many bytes, then only those bytes available, if any,
-     *            are read. If maxLength is 0 or less, then nothing is read and 0 is returned.
+     *            are read. If maxLength is 0, then nothing is read and 0 is returned.
      * @return The number of bytes read from the stream, or 0 if the end of stream was reached without reading bytes.
-     * @throws IllegalArgumentException if {@code len} is negative
+     * @throws IllegalArgumentException if {@code maxLength} is negative
      * @throws UncheckedIOException if an I/O error occurs
      */
     default int writeBytes(@NonNull final InputStream src, final int maxLength) throws UncheckedIOException {
@@ -240,7 +231,8 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Write a string as UTF8 bytes to this {@link WritableSequentialData}.
+     * Write a string as UTF8 bytes to this {@link WritableSequentialData}. The {@link #position()} is then incremented
+     * by the number of bytes written, which is the length of the string in UTF-8, not {@code value.length()}.
      *
      * @param value The string to write, can not be null
      */
@@ -411,7 +403,8 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Write a 32bit protobuf varint at current {@link #position()}.
+     * Write a 32bit protobuf varint at current {@link #position()}. The {@link #position()} is then incremented by the
+     * number of bytes written.
      *
      * <p>Non-negative integer var int can be 1 to 5 bytes. Negative integer with zigZag=false is
      * always 10 bytes. Negative integer with zigZag=true can be 1 to 5 bytes.
@@ -427,7 +420,8 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Write a 64bit protobuf varint at current {@link #position()}. A long var int can be 1 to 10 bytes.
+     * Write a 64bit protobuf varint at current {@link #position()}. A long var int can be 1 to 10 bytes. The
+     * {@link #position()} is then incremented by the number of bytes written.
      *
      * @param value long to write in var int format
      * @param zigZag use protobuf zigZag varint encoding, optimized for negative numbers
