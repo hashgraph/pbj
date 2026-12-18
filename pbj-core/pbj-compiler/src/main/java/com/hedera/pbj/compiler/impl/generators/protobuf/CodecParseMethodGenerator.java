@@ -223,7 +223,7 @@ class CodecParseMethodGenerator {
                             // and known fields with an unexpected wire type, go to defaultCase.
                             switch ($prefixtag) {
                         $caseStatements
-                                default -> $unknownFields = defaultCase($prefixtag, strictMode, parseUnknownFields, $unknownFields, input, maxSize);
+                                default -> $defaultCall
                             }
                         }""");
         list.add("""
@@ -268,8 +268,14 @@ class CodecParseMethodGenerator {
                             throw new IOException("Bad tag [" + $prefixtag + "], field [" + $prefixfield
                                     + "] wireType [" + wireType + "]");
                         }""");
+        // a map entry has only a key and a value, so its other fields are checked against the entry, not the
+        // enclosing message's schema, and are never kept on the enclosing message
+        final String defaultCall = prefix.isEmpty()
+                ? "$unknownFields = defaultCase(tag, strictMode, parseUnknownFields, $unknownFields, input, maxSize);"
+                : "unknownMapField($prefixtag, strictMode, input, maxSize);";
         for (int i = 0; i < list.size(); i++) {
             list.set(i, list.get(i)
+                .replace("$defaultCall", defaultCall)
                 .replace("$caseStatements", caseStatements.indent(DEFAULT_INDENT * 2).stripTrailing())
                 .replace("$prefix", prefix)
                 .replace("$schemaClassName", schemaClassName)

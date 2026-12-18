@@ -3,6 +3,7 @@ package com.hedera.pbj.integration.test;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.hedera.pbj.runtime.Codec;
 import com.hedera.pbj.runtime.ParseException;
@@ -12,9 +13,10 @@ import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
- * Fields inside a map entry other than its key (1) and value (2). Before #993 the generated parser handled them with
- * the enclosing map field's tag, so an unknown field inside an entry always failed with "Bad tag", whatever
- * {@code strictMode} and {@code parseUnknownFields} said. With options on, this also covers the array parser.
+ * Fields inside a map entry other than its key (1) and value (2). They are checked against the entry, not against the
+ * enclosing message's schema: an unknown field is skipped, or rejected in strict mode, and never kept on the enclosing
+ * message, even when unknown fields are parsed; a key or value with the wrong wire type is rejected. The generated
+ * {@code MapEntryUnknownFields} and {@code MapEntryWrongWireType} tests cover every map field of the test protos.
  */
 final class MapEntryUnknownFieldTest {
 
@@ -37,18 +39,28 @@ final class MapEntryUnknownFieldTest {
     }
 
     @Test
-    void unknownFieldInsideAnEntryIsKeptWhenAsked() throws ParseException {
+    void unknownFieldInsideAnEntryIsNotKeptWhenAsked() throws ParseException {
         final MessageWithMaps parsed = MessageWithMaps.PROTOBUF.parse(
                 ENTRY_WITH_UNKNOWN_FIELD.toReadableSequentialData(), false, true, Codec.DEFAULT_MAX_DEPTH);
         assertEquals(Map.of(1, "a"), parsed.mapInt32ToString());
-        // like parseImpl's other unknown fields, it is collected on the message
-        assertEquals(1, parsed.getUnknownFields().size());
-        assertEquals(3, parsed.getUnknownFields().getFirst().field());
+        // a map has nowhere to keep entry fields, so, like protoc, the parser drops it
+        assertTrue(parsed.getUnknownFields().isEmpty());
+        assertEquals(bytes(0x0A, 0x05, 0x08, 0x01, 0x12, 0x01, 'a'), MessageWithMaps.PROTOBUF.toBytes(parsed));
     }
 
     @Test
     void unknownFieldInsideAnEntryIsRejectedWhenStrict() {
         assertThrows(ParseException.class, () -> MessageWithMaps.PROTOBUF.parseStrict(ENTRY_WITH_UNKNOWN_FIELD));
+    }
+
+    /** The same entry, with its value written with wire type 0 (varint) instead of 2 (length-delimited). */
+    private static final Bytes VALUE_WITH_WRONG_WIRE_TYPE = bytes(0x0A, 0x04, 0x08, 0x01, 0x10, 0x01);
+
+    @Test
+    void valueWithTheWrongWireTypeIsRejected() {
+        // MessageWithMaps has no field 2, so this is not caught by looking the field up in its schema
+        assertThrows(ParseException.class, () -> MessageWithMaps.PROTOBUF.parse(VALUE_WITH_WRONG_WIRE_TYPE));
+        assertThrows(ParseException.class, () -> MessageWithMaps.PROTOBUF.parseStrict(VALUE_WITH_WRONG_WIRE_TYPE));
     }
 
     @Test
