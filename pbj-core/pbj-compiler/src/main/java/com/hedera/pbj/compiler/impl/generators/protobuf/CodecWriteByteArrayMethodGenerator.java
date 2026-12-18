@@ -58,7 +58,9 @@ final class CodecWriteByteArrayMethodGenerator {
                 int offset = startOffset;
             $fieldWriteLines
                 // Write unknown fields if there are any
-                for (final UnknownField uf : data.getUnknownFields()) {
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     offset += ProtoArrayWriterTools.writeUnsignedVarInt(output, offset, tag);
                     offset += uf.bytes().writeTo(output, offset);
@@ -73,6 +75,11 @@ final class CodecWriteByteArrayMethodGenerator {
                     .fieldsInOrder(fields).indent(DEFAULT_INDENT))
             .indent(DEFAULT_INDENT);
         // spotless:on
+    }
+
+    /** The Java name of a oneof's kind enum, such as {@code Model.ChoiceOneOfType}. */
+    private static String oneOfTypeName(final String modelClassName, final OneOfField oneOf) {
+        return "%s.%sOneOfType".formatted(modelClassName, oneOf.nameCamelFirstUpper());
     }
 
     /** Write a field with the {@code ProtoArrayWriterTools} helpers, as before, without its own oneof guard. */
@@ -129,7 +136,7 @@ final class CodecWriteByteArrayMethodGenerator {
 
         if (field.parent() != null) {
             final OneOfField oneOfField = field.parent();
-            final String oneOfType = "%s.%sOneOfType".formatted(modelClassName, oneOfField.nameCamelFirstUpper());
+            final String oneOfType = oneOfTypeName(modelClassName, oneOfField);
             getValueCode = "(%s)data.%s().as()".formatted(field.javaFieldType(), oneOfField.nameCamelFirstLower());
             prefix = oneOfGuard
                     ? prefix
