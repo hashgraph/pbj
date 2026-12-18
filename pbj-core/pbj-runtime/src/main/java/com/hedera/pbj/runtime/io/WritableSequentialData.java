@@ -38,9 +38,9 @@ public interface WritableSequentialData extends SequentialData {
         return false;
     }
 
-    /** Throws if this object is read-only and there is something to write into it. */
-    private void checkNotReadOnly(final long length) {
-        if (length > 0 && isReadOnly()) {
+    /** Throws if this object is read-only. */
+    private void checkNotReadOnly() {
+        if (isReadOnly()) {
             throw new ReadOnlyBufferException();
         }
     }
@@ -128,6 +128,7 @@ public interface WritableSequentialData extends SequentialData {
         if (length < 0) {
             throw new IllegalArgumentException("length must be >= 0");
         }
+        checkNotReadOnly();
 
         if (length == 0) {
             return;
@@ -136,7 +137,6 @@ public interface WritableSequentialData extends SequentialData {
         if (length > remaining()) {
             throw new BufferOverflowException();
         }
-        checkNotReadOnly(length);
 
         for (int i = offset; i < (offset + length); i++) {
             writeByte(src[i]);
@@ -161,7 +161,7 @@ public interface WritableSequentialData extends SequentialData {
         // Read by index and move the source's position last, so that a failed write leaves it where it was.
         final int srcPos = src.position();
         final int len = src.remaining();
-        checkNotReadOnly(len);
+        checkNotReadOnly();
         for (int i = 0; i < len; i++) {
             writeByte(src.get(srcPos + i));
         }
@@ -181,7 +181,7 @@ public interface WritableSequentialData extends SequentialData {
         if (remaining() < len) {
             throw new BufferOverflowException();
         }
-        checkNotReadOnly(len);
+        checkNotReadOnly();
         for (long i = 0; i < len; i++) {
             writeByte(src.getByte(i));
         }
@@ -211,7 +211,7 @@ public interface WritableSequentialData extends SequentialData {
         if (offset > src.length() - length) {
             throw new BufferUnderflowException();
         }
-        checkNotReadOnly(length);
+        checkNotReadOnly();
         for (long i = 0; i < length; i++) {
             writeByte(src.getByte(offset + i));
         }
@@ -230,8 +230,7 @@ public interface WritableSequentialData extends SequentialData {
      *            are read. If maxLength is 0 or less, then nothing is read and 0 is returned.
      * @return The number of bytes read from the stream, or 0 if the end of stream was reached without reading bytes.
      * @throws IllegalArgumentException if {@code len} is negative
-     * @throws ReadOnlyBufferException if this object is read-only. This can happen even when the stream has no bytes
-     *            left, because only reading shows where a stream ends.
+     * @throws ReadOnlyBufferException if this object is read-only, even if there is nothing to read
      * @throws UncheckedIOException if an I/O error occurs
      */
     default int writeBytes(@NonNull final InputStream src, final int maxLength) throws UncheckedIOException {
@@ -240,6 +239,8 @@ public interface WritableSequentialData extends SequentialData {
         if (maxLength < 0) {
             throw new IllegalArgumentException("The length must be >= 0");
         }
+        // The stream can't take a byte back, so find out if this object is read-only before reading the first one.
+        checkNotReadOnly();
 
         // If the length is zero, then we have nothing to read
         if (maxLength == 0) {
@@ -252,9 +253,6 @@ public interface WritableSequentialData extends SequentialData {
         if (numBytesToRead == 0) {
             return 0;
         }
-
-        // The stream can't take a byte back, so find out if this object is read-only before reading the first one.
-        checkNotReadOnly(numBytesToRead);
 
         // In this default implementation, we use a small buffer for reading from the stream.
         try {

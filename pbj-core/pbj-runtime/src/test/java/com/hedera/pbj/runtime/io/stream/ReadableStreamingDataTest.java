@@ -305,15 +305,23 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
     }
 
     @Test
-    @DisplayName("A read-only dst throws at the end of a stream, as the stream doesn't know yet that it is at its end")
-    void readOnlyDstAtTheEndOfTheStream() {
-        final var stream = new ReadableStreamingData(new ByteArrayInputStream(new byte[0]));
-        final var buffer = ByteBuffer.allocate(4).asReadOnlyBuffer();
-        final var data = BufferedData.wrap(buffer);
-        for (final var seq : List.of(stream, new TestReadeableSequentialData(stream))) {
-            assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(buffer));
-            assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(data));
+    @DisplayName("A read-only dst throws even if there is nothing to copy")
+    void readOnlyDstThrowsWhenThereIsNothingToCopy() {
+        // One stream doesn't know yet that it is at its end, one does, and one has bytes for a dst with no room
+        final var atItsEnd = new ReadableStreamingData(new ByteArrayInputStream(new byte[0]));
+        final var knowsItsEnd = new ReadableStreamingData(new byte[4]);
+        knowsItsEnd.limit(0);
+        final var notAtItsEnd = new ReadableStreamingData(new byte[4]);
+        for (final var stream : List.of(atItsEnd, knowsItsEnd, notAtItsEnd)) {
+            final var buffer =
+                    ByteBuffer.allocate(stream == notAtItsEnd ? 0 : 4).asReadOnlyBuffer();
+            final var data = BufferedData.wrap(buffer);
+            for (final var seq : List.of(stream, new TestReadeableSequentialData(stream))) {
+                assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(buffer));
+                assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(data));
+            }
         }
+        assertEquals(0, notAtItsEnd.position());
     }
 
     @Test

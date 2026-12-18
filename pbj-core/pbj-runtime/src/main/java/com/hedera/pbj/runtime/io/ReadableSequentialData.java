@@ -131,9 +131,6 @@ public interface ReadableSequentialData extends SequentialData {
      * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
      * of the copy.
      *
-     * <p>If {@code dst} is read-only, this method can throw even when this sequence has no bytes left, because only
-     * reading shows where a stream ends.
-     *
      * @param dst The destination {@link ByteBuffer}
      * @throws NullPointerException If {@code dst} is null
      * @throws ReadOnlyBufferException If {@code dst} is read-only
@@ -146,7 +143,7 @@ public interface ReadableSequentialData extends SequentialData {
         // continue to check as we process each byte. This is not efficient for buffers.
         final var len = dst.remaining();
         // This sequence may be a stream, which can't take a byte back, so find out if dst is read-only before reading.
-        if (len > 0 && hasRemaining() && dst.isReadOnly()) {
+        if (dst.isReadOnly()) {
             throw new ReadOnlyBufferException();
         }
         long bytesRead = 0;
@@ -173,9 +170,6 @@ public interface ReadableSequentialData extends SequentialData {
      * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
      * of the copy.
      *
-     * <p>If {@code dst} is read-only, this method can throw even when this sequence has no bytes left, because only
-     * reading shows where a stream ends.
-     *
      * @param dst The destination {@link BufferedData}
      * @throws ReadOnlyBufferException If {@code dst} is read-only
      * @throws UncheckedIOException If an I/O error occurs
@@ -187,7 +181,7 @@ public interface ReadableSequentialData extends SequentialData {
         // continue to check as we process each byte. This is not efficient for buffers.
         final var len = dst.remaining();
         // This sequence may be a stream, which can't take a byte back, so find out if dst is read-only before reading.
-        if (len > 0 && hasRemaining() && dst.isReadOnly()) {
+        if (dst.isReadOnly()) {
             throw new ReadOnlyBufferException();
         }
         long bytesRead = 0;

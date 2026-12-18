@@ -260,11 +260,6 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             final var seq = emptySequence();
             final var pos = seq.position();
 
-            // When we try to read bytes into a read-only dst, then we get nothing read
-            final var readOnly = ByteBuffer.allocate(10).asReadOnlyBuffer();
-            assertThat(seq.readBytes(BufferedData.wrap(readOnly.duplicate()))).isZero();
-            assertThat(seq.readBytes(readOnly)).isZero();
-
             // When we try to read bytes using a byte array, then we get nothing read
             assertThat(seq.readBytes(new byte[10])).isZero();
             assertThat(seq.readBytes(new byte[10], 0, 2)).isZero();
@@ -386,7 +381,6 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes into the dst, then the position does not change,
             // and the destination buffer is empty
             assertThat(seq.readBytes(dst)).isZero();
-            assertThat(seq.readBytes(dst.asReadOnlyBuffer())).isZero();
             assertThat(seq.position()).isEqualTo(pos);
             assertThat(dst.position()).isZero();
         }
@@ -397,12 +391,10 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // Given a sequence of bytes and an empty destination BufferedData
             final var seq = sequence(TEST_BYTES);
             final var dst = BufferedData.allocate(0);
-            final var readOnly = BufferedData.wrap(ByteBuffer.allocate(0).asReadOnlyBuffer());
             final var pos = seq.position();
             // When we try to read bytes into the dst, then the position does not change,
             // and the destination buffer is empty
             assertThat(seq.readBytes(dst)).isZero();
-            assertThat(seq.readBytes(readOnly)).isZero();
             assertThat(seq.position()).isEqualTo(pos);
             assertThat(dst.position()).isZero();
         }

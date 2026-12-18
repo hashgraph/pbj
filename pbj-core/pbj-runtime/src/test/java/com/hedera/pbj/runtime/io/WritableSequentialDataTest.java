@@ -18,7 +18,6 @@ import java.nio.ReadOnlyBufferException;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.DisplayName;
-import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
 
@@ -78,21 +77,25 @@ final class WritableSequentialDataTest extends WritableTestBase {
         }
         assertThat(seq.position()).isZero();
         assertThat(seq.limit()).isEqualTo(10);
-
-        // A copy from a stream fails even if the stream turns out to be at its end, but not if the length is 0
-        final var empty = new ByteArrayInputStream(new byte[0]);
-        assertThatThrownBy(() -> seq.writeBytes(empty, 4)).isInstanceOf(ReadOnlyBufferException.class);
-        assertThat(seq.writeBytes(stream, 0)).isZero();
     }
 
-    @Test
-    @DisplayName("Writing nothing to a read-only sequence is a no-op")
-    void writeNothingToReadOnlySequence() {
-        final var seq = new ReadOnlySequentialData();
-        seq.writeBytes(new byte[4], 1, 0);
-        seq.writeBytes(ByteBuffer.allocate(0));
-        seq.writeBytes(Bytes.EMPTY);
-        seq.writeBytes(Bytes.wrap("0123"), 1, 0);
+    @ParameterizedTest
+    @MethodSource("readOnlySequences")
+    @DisplayName("Writing nothing to a read-only sequence throws too")
+    void writeNothingToReadOnlySequenceThrows(final WritableSequentialData seq) {
+        assertThatThrownBy(() -> seq.writeBytes(new byte[4], 1, 0)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> seq.writeBytes(ByteBuffer.allocate(0))).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> seq.writeBytes(Bytes.EMPTY)).isInstanceOf(RuntimeException.class);
+        assertThatThrownBy(() -> seq.writeBytes(Bytes.wrap("0123"), 1, 0)).isInstanceOf(RuntimeException.class);
+
+        // A stream that is at its end, a length of 0, and no room
+        final var empty = new ByteArrayInputStream(new byte[0]);
+        assertThatThrownBy(() -> seq.writeBytes(empty, 4)).isInstanceOf(ReadOnlyBufferException.class);
+        final var stream = new ByteArrayInputStream(new byte[4]);
+        assertThatThrownBy(() -> seq.writeBytes(stream, 0)).isInstanceOf(ReadOnlyBufferException.class);
+        seq.limit(0);
+        assertThatThrownBy(() -> seq.writeBytes(stream, 4)).isInstanceOf(ReadOnlyBufferException.class);
+        assertThat(stream.available()).isEqualTo(4);
         assertThat(seq.position()).isZero();
     }
 
