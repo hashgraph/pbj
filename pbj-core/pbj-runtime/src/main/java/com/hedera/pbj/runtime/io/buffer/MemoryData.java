@@ -639,17 +639,19 @@ public final class MemoryData
         return len;
     }
 
-    @Override // to follow BufferedData semantics and not modify the dst position
+    @Override
     public long getBytes(final long offset, @NonNull final ByteBuffer dst) {
         final var len = Math.min(dst.remaining(), length() - offset);
         dst.put(dst.position(), segment.asByteBuffer(), Math.toIntExact(offset), Math.toIntExact(len));
+        dst.position(dst.position() + Math.toIntExact(len));
         return len;
     }
 
-    @Override // to follow BufferedData semantics and not modify the dst position
+    @Override
     public long getBytes(final long offset, @NonNull final BufferedData dst) {
         final var len = Math.min(dst.remaining(), length() - offset);
         dst.buffer.put(dst.buffer.position(), segment.asByteBuffer(), Math.toIntExact(offset), Math.toIntExact(len));
+        dst.buffer.position(dst.buffer.position() + Math.toIntExact(len));
         return len;
     }
 

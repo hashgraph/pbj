@@ -34,7 +34,6 @@ public final class CodecGenerator implements Generator {
         final String modelClassName = lookupHelper.getUnqualifiedClassForMessage(FileType.MODEL, msgDef);
         final String schemaClassName = lookupHelper.getUnqualifiedClassForMessage(FileType.SCHEMA, msgDef);
         final String codecClassName = lookupHelper.getUnqualifiedClassForMessage(FileType.CODEC, msgDef);
-        final String codecPackage = lookupHelper.getPackage(FileType.CODEC, msgDef);
 
         final List<Field> fields = new ArrayList<>();
         writer.addImport(lookupHelper.getPackage(FileType.MODEL, msgDef) + ".*");
@@ -60,12 +59,12 @@ public final class CodecGenerator implements Generator {
                 System.err.printf("WriterGenerator Warning - Unknown element: %s -- %s%n", item, item.getText());
             }
         }
-        final String writeSequentialMethod =
-                CodecWriteMethodGenerator.generateSequentialWriteMethod(modelClassName, schemaClassName, fields);
+        final String writeSequentialMethod = CodecWriteMethodGenerator.generateSequentialWriteMethod(
+                modelClassName, schemaClassName, fields, lookupHelper);
         final String writeRandomAccessMethod =
                 CodecWriteMethodGenerator.generateRandomAccessWriteMethod(modelClassName, schemaClassName, fields);
-        final String writeByteArrayMethod =
-                CodecWriteByteArrayMethodGenerator.generateWriteMethod(modelClassName, schemaClassName, fields);
+        final String writeByteArrayMethod = CodecWriteByteArrayMethodGenerator.generateWriteMethod(
+                modelClassName, schemaClassName, fields, lookupHelper);
 
         final String staticModifier = Generator.isInner(msgDef) ? " static" : "";
 

@@ -422,6 +422,7 @@ public sealed class BufferedData
     public long getBytes(final long offset, @NonNull final ByteBuffer dst) {
         final var len = Math.min(dst.remaining(), length() - offset);
         dst.put(dst.position(), buffer, Math.toIntExact(offset), Math.toIntExact(len));
+        dst.position(dst.position() + Math.toIntExact(len));
         return len;
     }
 
@@ -430,6 +431,7 @@ public sealed class BufferedData
     public long getBytes(final long offset, @NonNull final BufferedData dst) {
         final var len = Math.min(dst.remaining(), length() - offset);
         dst.buffer.put(dst.buffer.position(), buffer, Math.toIntExact(offset), Math.toIntExact(len));
+        dst.buffer.position(dst.buffer.position() + Math.toIntExact(len));
         return len;
     }
 

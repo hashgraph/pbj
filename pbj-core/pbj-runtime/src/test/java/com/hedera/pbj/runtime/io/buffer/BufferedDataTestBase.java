@@ -432,21 +432,21 @@ abstract class BufferedDataTestBase<
     }
 
     @Test
-    void getBytesLeavesPositionBufferedData() {
+    void getBytesMovesOnlyDstPositionBufferedData() {
         final var buf = wrap(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
         final var dst = BufferedData.allocate(4);
         buf.getBytes(1, dst);
         assertThat(buf.position()).isEqualTo(0);
-        assertThat(dst.position()).isEqualTo(0);
+        assertThat(dst.position()).isEqualTo(4);
     }
 
     @Test
-    void getBytesLeavesPositionByteBuffer() {
+    void getBytesMovesOnlyDstPositionByteBuffer() {
         final var buf = wrap(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
         final var dst = ByteBuffer.allocate(4);
         buf.getBytes(1, dst);
         assertThat(buf.position()).isEqualTo(0);
-        assertThat(dst.position()).isEqualTo(0);
+        assertThat(dst.position()).isEqualTo(4);
     }
 
     @Nested

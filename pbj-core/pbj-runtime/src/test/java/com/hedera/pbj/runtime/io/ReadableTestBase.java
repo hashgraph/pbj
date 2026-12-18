@@ -441,6 +441,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
                 final var subset = Arrays.copyOfRange(TEST_BYTES, (int) pos, (int) pos + 5);
                 assertThat(seq.readBytes(dst)).isEqualTo(5);
                 assertThat(dst.array()).isEqualTo(subset);
+                assertThat(dst.position()).isEqualTo(5);
                 assertThat(seq.position()).isEqualTo(pos + 5);
             }
         }
@@ -470,6 +471,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
                 final var subset = Arrays.copyOfRange(TEST_BYTES, (int) pos, (int) pos + 5);
                 assertThat(seq.readBytes(dst)).isEqualTo(5);
                 assertThat(dst).isEqualTo(BufferedData.wrap(subset));
+                assertThat(dst.position()).isEqualTo(5);
                 assertThat(seq.position()).isEqualTo(pos + 5);
             }
         }

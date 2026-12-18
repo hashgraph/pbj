@@ -4,6 +4,7 @@ package com.hedera.pbj.compiler.impl.generators.protobuf;
 import static com.hedera.pbj.compiler.impl.Common.DEFAULT_INDENT;
 
 import com.hedera.pbj.compiler.impl.Common;
+import com.hedera.pbj.compiler.impl.ContextualLookupHelper;
 import com.hedera.pbj.compiler.impl.Field;
 import com.hedera.pbj.compiler.impl.MapField;
 import com.hedera.pbj.compiler.impl.OneOfField;
@@ -20,22 +21,10 @@ import java.util.stream.Stream;
 final class CodecWriteByteArrayMethodGenerator {
 
     static String generateWriteMethod(
-            final String modelClassName, final String schemaClassName, final List<Field> fields) {
-        final String fieldWriteLines = buildFieldWriteLines(
-                modelClassName,
-                schemaClassName,
-                fields,
-                field -> {
-                    if (field.type() == Field.FieldType.ENUM) {
-                        if (field.repeated()) {
-                            return "data.%sProtoOrdinals()".formatted(field.nameCamelFirstLower());
-                        } else {
-                            return "data.%sProtoOrdinal()".formatted(field.nameCamelFirstLower());
-                        }
-                    }
-                    return " data.%s()".formatted(field.nameCamelFirstLower());
-                },
-                true);
+            final String modelClassName,
+            final String schemaClassName,
+            final List<Field> fields,
+            final ContextualLookupHelper lookupHelper) {
         // spotless:off
         return
             """
@@ -50,10 +39,28 @@ final class CodecWriteByteArrayMethodGenerator {
              * @throws IndexOutOfBoundsException If the output array is not large enough to hold the entire item.
              */
             protected final int writeImpl(@NonNull $modelClass data, @NonNull byte[] output, final int startOffset) {
+                return writeTo(data, output, startOffset, startOffset + data.protobufSize());
+            }
+
+            /**
+             * Writes an item to the given byte array. Generated codecs call this directly for nested messages, so the call
+             * is static and can be inlined.
+             *
+             * @param data The item to write. Must not be null.
+             * @param output The byte array to write to, this must be large enough to hold the entire item.
+             * @param startOffset The offset in the output array to start writing at.
+             * @param end The end of the item, {@code startOffset + data.protobufSize()}; no byte at or after it is written.
+             * @return The number of bytes written to the output array.
+             * @throws IndexOutOfBoundsException If the output array is not large enough to hold the entire item.
+             */
+            public static int writeTo(
+                    @NonNull final $modelClass data, @NonNull final byte[] output, final int startOffset, final int end) {
                 int offset = startOffset;
             $fieldWriteLines
                 // Write unknown fields if there are any
-                for (final UnknownField uf : data.getUnknownFields()) {
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     offset += ProtoArrayWriterTools.writeUnsignedVarInt(output, offset, tag);
                     offset += uf.bytes().writeTo(output, offset);
@@ -62,9 +69,32 @@ final class CodecWriteByteArrayMethodGenerator {
             }
             """
             .replace("$modelClass", modelClassName)
-            .replace("$fieldWriteLines", fieldWriteLines)
+            .replace("$fieldWriteLines", new InlineFieldCodeGenerator(
+                    InlineFieldCodeGenerator.Target.BYTE_ARRAY, "data.", lookupHelper,
+                    field -> fallback(field, modelClassName, schemaClassName))
+                    .fieldsInOrder(fields).indent(DEFAULT_INDENT))
             .indent(DEFAULT_INDENT);
         // spotless:on
+    }
+
+    /** The Java name of a oneof's kind enum, such as {@code Model.ChoiceOneOfType}. */
+    private static String oneOfTypeName(final String modelClassName, final OneOfField oneOf) {
+        return "%s.%sOneOfType".formatted(modelClassName, oneOf.nameCamelFirstUpper());
+    }
+
+    /** Write a field with the {@code ProtoArrayWriterTools} helpers, as before, without its own oneof guard. */
+    private static String fallback(final Field field, final String modelClassName, final String schemaClassName) {
+        return generateFieldWriteLines(field, modelClassName, schemaClassName, valueCode(field), true, false) + "\n";
+    }
+
+    /** Java code reading a field outside a oneof from {@code data}. */
+    private static String valueCode(final Field field) {
+        if (field.type() == Field.FieldType.ENUM) {
+            return field.repeated()
+                    ? "data.%sProtoOrdinals()".formatted(field.nameCamelFirstLower())
+                    : "data.%sProtoOrdinal()".formatted(field.nameCamelFirstLower());
+        }
+        return " data.%s()".formatted(field.nameCamelFirstLower());
     }
 
     private static String buildFieldWriteLines(
@@ -79,7 +109,7 @@ final class CodecWriteByteArrayMethodGenerator {
                         : Stream.of(field))
                 .sorted(Comparator.comparingInt(Field::fieldNumber))
                 .map(field -> generateFieldWriteLines(
-                        field, modelClassName, schemaClassName, getValueBuilder.apply(field), skipDefault))
+                        field, modelClassName, schemaClassName, getValueBuilder.apply(field), skipDefault, true))
                 .collect(Collectors.joining("\n"))
                 .indent(DEFAULT_INDENT);
     }
@@ -91,6 +121,7 @@ final class CodecWriteByteArrayMethodGenerator {
      * @param modelClassName The model class name for model class for message type we are generating writer for
      * @param getValueCode java code to get the value of field
      * @param skipDefault skip writing the field if it has default value (for non-oneOf only)
+     * @param oneOfGuard for a oneof member, whether to add the comment and kind check; false inside a switch case
      * @return java code to write field to output
      */
     private static String generateFieldWriteLines(
@@ -98,16 +129,23 @@ final class CodecWriteByteArrayMethodGenerator {
             final String modelClassName,
             final String schemaClassName,
             String getValueCode,
-            boolean skipDefault) {
+            boolean skipDefault,
+            boolean oneOfGuard) {
         final String fieldDef = schemaClassName + "." + Common.camelToUpperSnake(field.name());
         String prefix = "// [%d] - %s%n".formatted(field.fieldNumber(), field.name());
 
         if (field.parent() != null) {
             final OneOfField oneOfField = field.parent();
-            final String oneOfType = "%s.%sOneOfType".formatted(modelClassName, oneOfField.nameCamelFirstUpper());
+            final String oneOfType = oneOfTypeName(modelClassName, oneOfField);
             getValueCode = "(%s)data.%s().as()".formatted(field.javaFieldType(), oneOfField.nameCamelFirstLower());
-            prefix += "if (data.%s().kind() == %s.%s)%n"
-                    .formatted(oneOfField.nameCamelFirstLower(), oneOfType, Common.camelToUpperSnake(field.name()));
+            prefix = oneOfGuard
+                    ? prefix
+                            + "if (data.%s().kind() == %s.%s) "
+                                    .formatted(
+                                            oneOfField.nameCamelFirstLower(),
+                                            oneOfType,
+                                            Common.camelToUpperSnake(field.name()))
+                    : "";
         }
         // spotless:off
         final String writeMethodName = field.methodNameType();

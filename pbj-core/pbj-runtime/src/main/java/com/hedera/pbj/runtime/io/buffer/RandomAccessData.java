@@ -149,7 +149,8 @@ public interface RandomAccessData {
 
     ///
     /// Writes a given byte buffer to the current object at a specified offset, in bytes.
-    /// The byte buffer is written starting from its current position and up to its limit.
+    /// The byte buffer is written starting from its current position and up to its limit, and its position
+    /// moves by the number of bytes written.
     ///
     /// @return The number of bytes written.
     /// @throws BufferOverflowException if the number of available bytes in the source buffer
@@ -208,8 +209,8 @@ public interface RandomAccessData {
      * {@link ByteBuffer#remaining()} number of bytes. If {@link ByteBuffer#remaining()} is larger than the number
      * of bytes between {@code offset} and {@link #length()}, only the maximum available bytes are read. The total
      * number of bytes actually read are returned. The bytes will be placed starting at index
-     * {@link ByteBuffer#position()} of the destination buffer. If the number of bytes between {@code offset} and
-     * {@link #length()} is 0, then 0 is returned.
+     * {@link ByteBuffer#position()} of the destination buffer, and the destination's position moves by the number of
+     * bytes read. If the number of bytes between {@code offset} and {@link #length()} is 0, then 0 is returned.
      *
      * @param offset The offset into data to begin reading bytes
      * @param dst The destination {@link ByteBuffer}
@@ -233,8 +234,8 @@ public interface RandomAccessData {
      * {@link BufferedData#remaining()} number of bytes. If {@link BufferedData#remaining()} is larger than the
      * number of bytes between {@code offset} and {@link #length()}, only the remaining bytes are read. The total
      * number of bytes actually read are returned. The bytes will be placed starting at index
-     * {@link BufferedData#position()} of the buffer. If the number of bytes between {@code offset} and
-     * {@link #length()} is 0, then 0 is returned.
+     * {@link BufferedData#position()} of the destination buffer, and the destination's position moves by the number of
+     * bytes read. If the number of bytes between {@code offset} and {@link #length()} is 0, then 0 is returned.
      *
      * @param offset The offset into data to begin reading bytes
      * @param dst The destination {@link BufferedData}

@@ -124,9 +124,9 @@ public interface ReadableSequentialData extends SequentialData {
      * Read bytes starting at current {@link #position()} into the destination {@link ByteBuffer}, up to
      * {@link ByteBuffer#remaining()} number of bytes. If {@link ByteBuffer#remaining()} is larger than the remaining
      * bytes in the sequence, only the remaining bytes are read. The total number of bytes actually read are returned.
-     * The bytes will be placed starting at index {@link ByteBuffer#position()} of the buffer and the
-     * {@link #position()} will be incremented by the number of bytes read. If no bytes are available in the sequence,
-     * then 0 is returned.
+     * The bytes will be placed starting at index {@link ByteBuffer#position()} of the buffer. The buffer's position
+     * and the {@link #position()} of this sequence will both be incremented by the number of bytes read. If no bytes
+     * are available in the sequence, then 0 is returned.
      *
      * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
      * of the copy.
@@ -163,9 +163,9 @@ public interface ReadableSequentialData extends SequentialData {
      * Read bytes starting at current {@link #position()} into the destination {@link BufferedData}, up to
      * {@link BufferedData#remaining()} number of bytes. If {@link BufferedData#remaining()} is larger than the
      * remaining bytes in the sequence, only the remaining bytes are read. The total number of bytes actually read are
-     * returned. The bytes will be placed starting at index {@link BufferedData#position()} of the buffer. The
-     * {@link #position()} will be incremented by the number of bytes read. If no bytes are available in the sequence,
-     * then 0 is returned.
+     * returned. The bytes will be placed starting at index {@link BufferedData#position()} of the buffer. The buffer's
+     * position and the {@link #position()} of this sequence will both be incremented by the number of bytes read. If
+     * no bytes are available in the sequence, then 0 is returned.
      *
      * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
      * of the copy.

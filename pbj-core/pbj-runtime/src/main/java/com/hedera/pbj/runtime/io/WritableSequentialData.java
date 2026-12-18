@@ -145,8 +145,8 @@ public interface WritableSequentialData extends SequentialData {
 
     /**
      * This method writes the entire content of the given {@link ByteBuffer}, all bytes between its current
-     * {@link #position()} and {@link #limit()}. The {@link #position()} of this sequence is then incremented by number
-     * of written bytes.
+     * {@link #position()} and {@link #limit()}. The buffer's position and the {@link #position()} of this sequence
+     * will both be incremented by the number of bytes written.
      *
      * @param src The source {@link ByteBuffer} to write, its {@link #position()} and {@link #limit()} is expected to
      *            be set correctly

@@ -49,6 +49,7 @@ public class BufferedDataGetBytes {
     public void heapToHeapByteBuffer(final Blackhole blackhole) {
         final ByteBuffer dst = ByteBuffer.allocate(window);
         for (int i = 0; i < size - window; i++) {
+            dst.clear();
             heapData.getBytes(i, dst);
             blackhole.consume(dst);
         }
@@ -58,6 +59,7 @@ public class BufferedDataGetBytes {
     public void heapToDirectByteBuffer(final Blackhole blackhole) {
         final ByteBuffer dst = ByteBuffer.allocateDirect(window);
         for (int i = 0; i < size - window; i++) {
+            dst.clear();
             heapData.getBytes(i, dst);
             blackhole.consume(dst);
         }
@@ -84,6 +86,7 @@ public class BufferedDataGetBytes {
     public void directToHeapByteBuffer(final Blackhole blackhole) {
         final ByteBuffer dst = ByteBuffer.allocate(window);
         for (int i = 0; i < size - window; i++) {
+            dst.clear();
             directData.getBytes(i, dst);
             blackhole.consume(dst);
         }
@@ -93,6 +96,7 @@ public class BufferedDataGetBytes {
     public void directToDirectByteBuffer(final Blackhole blackhole) {
         final ByteBuffer dst = ByteBuffer.allocateDirect(window);
         for (int i = 0; i < size - window; i++) {
+            dst.clear();
             directData.getBytes(i, dst);
             blackhole.consume(dst);
         }

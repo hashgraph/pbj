@@ -52,6 +52,7 @@ final class DirectBufferedData extends BufferedData {
         final int dstPos = dst.position();
         final int dstArrOffset = dst.arrayOffset();
         UnsafeUtils.getDirectBufferToArray(buffer, offset, dstArr, dstArrOffset + dstPos, Math.toIntExact(len));
+        dst.position(dstPos + Math.toIntExact(len));
         return len;
     }
 

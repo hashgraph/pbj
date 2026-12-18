@@ -4,6 +4,7 @@ package com.hedera.pbj.compiler.impl.generators.protobuf;
 import static com.hedera.pbj.compiler.impl.Common.DEFAULT_INDENT;
 
 import com.hedera.pbj.compiler.impl.Common;
+import com.hedera.pbj.compiler.impl.ContextualLookupHelper;
 import com.hedera.pbj.compiler.impl.Field;
 import com.hedera.pbj.compiler.impl.MapField;
 import com.hedera.pbj.compiler.impl.OneOfField;
@@ -20,10 +21,18 @@ import java.util.stream.Stream;
 final class CodecWriteMethodGenerator {
 
     static String generateSequentialWriteMethod(
-            final String modelClassName, final String schemaClassName, final List<Field> fields) {
-        final String fieldWriteLines = buildFieldWriteLines(
-                fields,
-                f -> generateFieldSequentialWriteLines(f, modelClassName, schemaClassName, valueBuilder(f), true));
+            final String modelClassName,
+            final String schemaClassName,
+            final List<Field> fields,
+            final ContextualLookupHelper lookupHelper) {
+        final String fieldWriteLines = new InlineFieldCodeGenerator(
+                        InlineFieldCodeGenerator.Target.STREAM,
+                        "data.",
+                        lookupHelper,
+                        f -> generateFieldSequentialWriteLines(
+                                        f, modelClassName, schemaClassName, valueBuilder(f), true, false)
+                                + "\n")
+                .fieldsInOrder(fields);
         // spotless:off
         return
             """
@@ -35,10 +44,23 @@ final class CodecWriteMethodGenerator {
              * @throws IOException If there is a problem writing
              */
             protected final void writeImpl(@NonNull $modelClass data, @NonNull final WritableSequentialData out) throws IOException {
-                $fieldWriteLines
-                final List<UnknownField> unknownFields = data.getUnknownFields();
-                for (int i = 0; i < unknownFields.size(); i++) {
-                    final UnknownField uf = unknownFields.get(i);
+                writeTo(data, out);
+            }
+
+            /**
+             * Write out a $modelClass model to output stream in protobuf format. Generated codecs call this directly for
+             * nested messages, so the call is static and can be inlined.
+             *
+             * @param data The input model data to write
+             * @param out The output stream to write to
+             * @throws IOException If there is a problem writing
+             */
+            public static void writeTo(@NonNull final $modelClass data, @NonNull final WritableSequentialData out)
+                    throws IOException {
+            $fieldWriteLines
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     out.writeVarInt(tag, false);
                     uf.bytes().writeTo(out);
@@ -46,7 +68,7 @@ final class CodecWriteMethodGenerator {
             }
             """
             .replace("$modelClass", modelClassName)
-            .replace("$fieldWriteLines", fieldWriteLines)
+            .replace("$fieldWriteLines", fieldWriteLines.indent(DEFAULT_INDENT))
             .indent(DEFAULT_INDENT);
         // spotless:on
     }
@@ -69,6 +91,8 @@ final class CodecWriteMethodGenerator {
      * @param field The field to generate writing line of code for
      * @param modelClassName The model class name for model class for message type we are generating writer for
      * @param getValueCode java code to get the value of field
+     * @param skipDefault skip writing the field if it has default value (for non-oneOf only)
+     * @param oneOfGuard for a oneof member, whether to add the comment and kind check; false inside a switch case
      * @return java code to write field to output
      */
     private static String generateFieldSequentialWriteLines(
@@ -76,7 +100,8 @@ final class CodecWriteMethodGenerator {
             final String modelClassName,
             final String schemaClassName,
             String getValueCode,
-            boolean skipDefault) {
+            boolean skipDefault,
+            boolean oneOfGuard) {
         final String fieldDef = schemaClassName + "." + Common.camelToUpperSnake(field.name());
         String prefix = "// [%d] - %s%n".formatted(field.fieldNumber(), field.name());
 
@@ -84,8 +109,14 @@ final class CodecWriteMethodGenerator {
             final OneOfField oneOfField = field.parent();
             final String oneOfType = "%s.%sOneOfType".formatted(modelClassName, oneOfField.nameCamelFirstUpper());
             getValueCode = "(%s)data.%s().as()".formatted(field.javaFieldType(), oneOfField.nameCamelFirstLower());
-            prefix += "if (data.%s().kind() == %s.%s)%n"
-                    .formatted(oneOfField.nameCamelFirstLower(), oneOfType, Common.camelToUpperSnake(field.name()));
+            prefix = oneOfGuard
+                    ? prefix
+                            + "if (data.%s().kind() == %s.%s) "
+                                    .formatted(
+                                            oneOfField.nameCamelFirstLower(),
+                                            oneOfType,
+                                            Common.camelToUpperSnake(field.name()))
+                    : "";
         }
         // spotless:off
         final String writeMethodName = field.methodNameType();
@@ -140,7 +171,7 @@ final class CodecWriteMethodGenerator {
                         mapEntryField == mapField.keyField() ? "k" : (mapEntryField == mapField.valueField() ? "v" : null);
                 final String fieldWriteLines = buildFieldWriteLines(
                         mapEntryFields,
-                        f -> generateFieldSequentialWriteLines(f, f.name(), schemaClassName, getValueBuilder.apply(f), false));
+                        f -> generateFieldSequentialWriteLines(f, f.name(), schemaClassName, getValueBuilder.apply(f), false, false));
                 final String fieldSizeOfLines = CodecMeasureRecordMethodGenerator.buildFieldSizeOfLines(
                         field.name(),
                         mapEntryFields,
@@ -209,9 +240,10 @@ final class CodecWriteMethodGenerator {
             protected final long writeImpl(@NonNull $modelClass data, @NonNull final RandomAccessData out, final long offset) throws IOException {
                 long bytesWritten = 0;
                 $fieldWriteLines
-                final List<UnknownField> unknownFields = data.getUnknownFields();
-                for (int i = 0; i < unknownFields.size(); i++) {
-                    final UnknownField uf = unknownFields.get(i);
+                // Write unknown fields if there are any
+                final List<UnknownField> $unknownFields = data.getUnknownFields();
+                for (int i = 0; i < $unknownFields.size(); i++) {
+                    final UnknownField uf = $unknownFields.get(i);
                     final int tag = (uf.field() << TAG_FIELD_OFFSET) | uf.wireType().ordinal();
                     bytesWritten += out.putVarInt(offset + bytesWritten, tag, false);
                     bytesWritten += uf.bytes().writeTo(out, offset + bytesWritten);

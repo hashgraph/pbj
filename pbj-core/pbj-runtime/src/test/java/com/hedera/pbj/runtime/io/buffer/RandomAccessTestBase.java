@@ -13,6 +13,7 @@ import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.nio.BufferOverflowException;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.stream.IntStream;
@@ -117,6 +118,53 @@ public abstract class RandomAccessTestBase extends ReadableTestBase {
         assertThatThrownBy(() -> buf.getBytes(4, dst, 6, 4))
                 .isInstanceOfAny(IndexOutOfBoundsException.class, BufferOverflowException.class);
         assertThat(dst).containsOnly(0);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void getBytesAppendsToByteBuffer(final boolean direct) {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        final var dst = direct ? ByteBuffer.allocateDirect(8) : ByteBuffer.allocate(8);
+        dst.put((byte) 9);
+
+        assertThat(buf.getBytes(5, dst)).isEqualTo(3);
+        assertThat(dst.position()).isEqualTo(4);
+        assertThat(buf.getBytes(0, dst)).isEqualTo(4);
+        assertThat(dst.position()).isEqualTo(8);
+
+        final byte[] copied = new byte[8];
+        dst.get(0, copied);
+        assertThat(copied).isEqualTo(new byte[] {9, 5, 6, 7, 0, 1, 2, 3});
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void getBytesAppendsToBufferedData(final boolean offHeap) {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        final var dst = offHeap ? BufferedData.allocateOffHeap(8) : BufferedData.allocate(8);
+        dst.writeByte((byte) 9);
+
+        assertThat(buf.getBytes(5, dst)).isEqualTo(3);
+        assertThat(dst.position()).isEqualTo(4);
+        assertThat(buf.getBytes(0, dst)).isEqualTo(4);
+        assertThat(dst.position()).isEqualTo(8);
+
+        final byte[] copied = new byte[8];
+        dst.getBytes(0, copied);
+        assertThat(copied).isEqualTo(new byte[] {9, 5, 6, 7, 0, 1, 2, 3});
+    }
+
+    @Test
+    void getBytesWithBadOffsetLeavesDstPosition() {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        final var byteBuffer = ByteBuffer.allocate(4).position(1);
+        assertThatThrownBy(() -> buf.getBytes(-1, byteBuffer)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(byteBuffer.position()).isEqualTo(1);
+
+        final var bufferedData = BufferedData.allocate(4);
+        bufferedData.skip(1);
+        assertThatThrownBy(() -> buf.getBytes(-1, bufferedData)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(bufferedData.position()).isEqualTo(1);
     }
 
     @Test
