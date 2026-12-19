@@ -25,11 +25,13 @@ import io.helidon.http.HeaderNames;
 import io.helidon.http.Status;
 import io.helidon.http.WritableHeaders;
 import io.helidon.http.http2.FlowControl;
+import io.helidon.http.http2.Http2ErrorCode;
 import io.helidon.http.http2.Http2Flag;
 import io.helidon.http.http2.Http2FrameData;
 import io.helidon.http.http2.Http2FrameHeader;
 import io.helidon.http.http2.Http2FrameTypes;
 import io.helidon.http.http2.Http2Headers;
+import io.helidon.http.http2.Http2RstStream;
 import io.helidon.http.http2.Http2StreamState;
 import io.helidon.http.http2.Http2StreamWriter;
 import io.helidon.metrics.api.Metrics;
@@ -76,6 +78,8 @@ class PbjProtocolHandlerTest {
     private ConnectionContext connectionContext;
 
     private PeerInfo remotePeer;
+    private FutureTask<Void> lastDataCall;
+    private Thread lastDataThread;
 
     @BeforeEach
     void setUp() {
@@ -682,7 +686,9 @@ class PbjProtocolHandlerTest {
         useMethodType(type);
         final PbjProtocolHandler handler = deadlineHandler();
         handler.init();
-        handler.data(createDataFrameHeader(5), BufferData.create(new byte[10]));
+        final Http2FrameHeader notLast =
+                Http2FrameHeader.create(10, Http2FrameTypes.DATA, Http2Flag.DataFlags.create(0), streamId);
+        handler.data(notLast, BufferData.create(new byte[10]));
         assertThat(service.receivedBytes).containsExactly(Bytes.EMPTY, Bytes.EMPTY);
         assertThat(service.error).isNull();
     }
@@ -723,6 +729,107 @@ class PbjProtocolHandlerTest {
         message.get(2, TimeUnit.SECONDS);
         assertThat(service.error).isInstanceOf(GrpcException.class);
         assertThat(service.errorCount).isEqualTo(1);
+    }
+
+    @ParameterizedTest
+    @EnumSource(
+            value = ServiceInterface.MethodType.class,
+            names = {"SERVER_STREAMING", "BIDI_STREAMING"})
+    void streamingResponseKeepsTheStreamHalfClosedRemoteUntilTheResponseCompletes(
+            final ServiceInterface.MethodType type) throws Exception {
+        final PbjProtocolHandler handler = streamingHandlerWithClientEndStreamSent(type);
+
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.HALF_CLOSED_REMOTE);
+        assertThat(lastDataCall.isDone()).isFalse();
+
+        service.replies.onComplete();
+
+        lastDataCall.get(2, TimeUnit.SECONDS);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+    }
+
+    @Test
+    void clientResetReleasesAStreamWaitingForItsResponse() throws Exception {
+        final PbjProtocolHandler handler =
+                streamingHandlerWithClientEndStreamSent(ServiceInterface.MethodType.SERVER_STREAMING);
+
+        handler.rstStream(new Http2RstStream(Http2ErrorCode.CANCEL));
+
+        lastDataCall.get(2, TimeUnit.SECONDS);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+    }
+
+    @Test
+    void serviceErrorReleasesAStreamWaitingForItsResponse() throws Exception {
+        final PbjProtocolHandler handler =
+                streamingHandlerWithClientEndStreamSent(ServiceInterface.MethodType.SERVER_STREAMING);
+
+        service.replies.onError(new GrpcException(GrpcStatus.UNAVAILABLE));
+
+        lastDataCall.get(2, TimeUnit.SECONDS);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+    }
+
+    @Test
+    void failedResponseWriteReleasesAStreamWaitingForItsResponse() throws Exception {
+        streamWriter = new StreamWriterStub() {
+            @Override
+            public void writeData(final Http2FrameData frame, final FlowControl.Outbound control) {
+                throw new IllegalStateException("Flow control update wait time-out");
+            }
+        };
+        final PbjProtocolHandler handler =
+                streamingHandlerWithClientEndStreamSent(ServiceInterface.MethodType.SERVER_STREAMING);
+
+        assertThatThrownBy(() -> service.replies.onNext(Bytes.EMPTY)).isInstanceOf(RuntimeException.class);
+
+        lastDataCall.get(2, TimeUnit.SECONDS);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+        assertSingleTerminalStatus(GrpcStatus.INTERNAL);
+    }
+
+    @Test
+    void connectionCloseInterruptReleasesAStreamWaitingForItsResponse() throws Exception {
+        final PbjProtocolHandler handler =
+                streamingHandlerWithClientEndStreamSent(ServiceInterface.MethodType.SERVER_STREAMING);
+
+        lastDataThread.interrupt();
+
+        lastDataCall.get(2, TimeUnit.SECONDS);
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+    }
+
+    @Test
+    void streamingResponseCompletedBeforeClientEndStreamClosesTheStreamImmediately() {
+        useMethodType(ServiceInterface.MethodType.SERVER_STREAMING);
+        final PbjProtocolHandler handler = deadlineHandler();
+        handler.init();
+        service.replies.onComplete();
+
+        sendAllData(handler, createRequestData("Alice"));
+
+        assertThat(handler.streamState()).isEqualTo(Http2StreamState.CLOSED);
+    }
+
+    /**
+     * Starts a streaming call and sends the client's END_STREAM on a separate thread, as Helidon's stream thread
+     * would, returning once the service has been told the client finished sending.
+     */
+    private PbjProtocolHandler streamingHandlerWithClientEndStreamSent(final ServiceInterface.MethodType type)
+            throws InterruptedException {
+        useMethodType(type);
+        final CountDownLatch endStreamDelivered = new CountDownLatch(1);
+        service.onEndStream = endStreamDelivered::countDown;
+        final PbjProtocolHandler handler = deadlineHandler();
+        handler.init();
+        final Bytes request = createRequestData("Alice");
+        lastDataCall = new FutureTask<>(() -> {
+            sendAllData(handler, request);
+            return null;
+        });
+        lastDataThread = Thread.startVirtualThread(lastDataCall);
+        assertThat(endStreamDelivered.await(2, TimeUnit.SECONDS)).isTrue();
+        return handler;
     }
 
     private void useMethodType(final ServiceInterface.MethodType type) {
@@ -830,7 +937,7 @@ class PbjProtocolHandlerTest {
     }
 
     @Test
-    void errorThrownForOnNextWhenStreamIsClosed() {
+    void errorThrownForOnNextWhenStreamIsClosed() throws Exception {
         // Use a custom streamWriter that will throw an exception when "streamClosed" is set to true, and it is
         // asked to write something. This can be used to simulate what happens when the network connection fails.
         final var streamClosed = new AtomicBoolean(false);
@@ -846,11 +953,13 @@ class PbjProtocolHandlerTest {
         // Within this test, the replyRef will be set once when the setup is complete, and then
         // will be available for the test code to use to call onNext, onError, etc. as required.
         final var replyRef = new AtomicReference<Pipeline<? super HelloReply>>();
+        final var replyReady = new CountDownLatch(1);
         route = new PbjMethodRoute(
                 new GreeterServiceImpl() {
                     @Override
                     public void sayHelloStreamReply(HelloRequest request, Pipeline<? super HelloReply> replies) {
                         replyRef.set(replies);
+                        replyReady.countDown();
                     }
                 },
                 PbjGrpcServiceConfig.DEFAULT,
@@ -867,7 +976,14 @@ class PbjProtocolHandlerTest {
                 deadlineDetector,
                 connectionContext);
         handler.init();
-        sendAllData(handler, createRequestData("Alice"));
+        // The response stays open after the client's END_STREAM, so the last DATA frame waits like Helidon's thread.
+        final var request = createRequestData("Alice");
+        final var lastData = new FutureTask<Void>(() -> {
+            sendAllData(handler, request);
+            return null;
+        });
+        Thread.startVirtualThread(lastData);
+        assertThat(replyReady.await(2, TimeUnit.SECONDS)).isTrue();
 
         final var replies = replyRef.get();
         assertThat(replies).isNotNull();
@@ -883,6 +999,7 @@ class PbjProtocolHandlerTest {
         assertThat(route.failedHttpRequestCounter().count()).isEqualTo(0);
         assertThat(route.failedUnknownRequestCounter().count()).isEqualTo(0);
         assertThat(route.failedResponseCounter().count()).isEqualTo(1);
+        lastData.get(2, TimeUnit.SECONDS);
     }
 
     private Bytes createRequestData(String name) {
@@ -1060,6 +1177,7 @@ class PbjProtocolHandlerTest {
         private Runnable onOpen = () -> {};
         private Runnable onMessage = () -> {};
         private Runnable onError = () -> {};
+        private Runnable onEndStream = () -> {};
         private Pipeline<? super Bytes> replies;
 
         static final Method METHOD = () -> "m";
@@ -1113,6 +1231,11 @@ class PbjProtocolHandlerTest {
                 @Override
                 public void onComplete() {
                     completed = true;
+                }
+
+                @Override
+                public void clientEndStreamReceived() {
+                    onEndStream.run();
                 }
             };
         }
