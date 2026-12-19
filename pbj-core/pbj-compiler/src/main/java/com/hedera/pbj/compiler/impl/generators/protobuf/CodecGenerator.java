@@ -123,6 +123,7 @@ public final class CodecGenerator implements Generator {
         writer.addImport(lookupHelper.getFullyQualifiedMessageClassname(FileType.MODEL, msgDef));
         writer.addImport("static " + lookupHelper.getFullyQualifiedMessageClassname(FileType.SCHEMA, msgDef) + ".*");
         writer.addImport("static com.hedera.pbj.runtime.ProtoConstants.*");
+        writer.addImport("static com.hedera.pbj.runtime.CodecParseTools.*");
         writer.addImport("static com.hedera.pbj.runtime.ProtoParserTools.*");
         writer.addImport("static com.hedera.pbj.runtime.ProtoRandomAccessWriterTools.*");
         writer.addImport("static com.hedera.pbj.runtime.ProtoWriterTools.*");
@@ -170,7 +171,7 @@ public final class CodecGenerator implements Generator {
                 .replace("$codecClass", codecClassName)
                 .replace("$cacheableSupport", cacheableSupport)
                 .replace("$unsetOneOfConstants", CodecParseMethodGenerator.generateUnsetOneOfConstants(fields))
-                .replace("$parseMethod", CodecParseMethodGenerator.generateParseMethod(sbFunc, modelClassName, schemaClassName, fields, !cacheableSupport.isBlank()))
+                .replace("$parseMethod", CodecParseMethodGenerator.generateParseMethod(sbFunc, modelClassName, schemaClassName, fields, !cacheableSupport.isBlank(), lookupHelper))
                 .replace("$writeSequentialMethod", writeSequentialMethod)
                 .replace("$writeRandomAccessMethod", writeRandomAccessMethod)
                 .replace("$writeByteArrayMethod", writeByteArrayMethod)

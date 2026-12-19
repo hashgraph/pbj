@@ -73,6 +73,16 @@ final class CodecWriteMethodGenerator {
         // spotless:on
     }
 
+    /** Java code reading a field outside a oneof from {@code data}. */
+    private static String valueCode(final Field field) {
+        if (field.type() == Field.FieldType.ENUM) {
+            return field.repeated()
+                    ? "data.%sProtoOrdinals()".formatted(field.nameCamelFirstLower())
+                    : "data.%sProtoOrdinal()".formatted(field.nameCamelFirstLower());
+        }
+        return "data.%s()".formatted(field.nameCamelFirstLower());
+    }
+
     private static String buildFieldWriteLines(
             final List<Field> fields, final Function<Field, String> fieldWriteLines) {
         return fields.stream()
