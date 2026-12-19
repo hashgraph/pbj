@@ -13,6 +13,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.util.Objects;
 
 /**
  * Represents data which may be accessed out of order in some random manner. Unlike {@link SequentialData},
@@ -24,6 +25,11 @@ import java.security.MessageDigest;
  * By default, the "put" methods throw the `UnsupportedOperationException` and must be overridden in concrete classes
  * to implement the write operations. If a backing datastore such as a `MemorySegment` in the `MemoryData` class
  * is readonly, then calling a "put" method would still throw an exception because the store is immutable.
+ *
+ * <p><b>When a copy fails.</b> A copy method checks its arguments, the room, and whether the destination is read-only
+ * before it moves anything. If a check fails, the method throws and nothing changes. An error in the middle of a copy,
+ * such as an I/O error or a destination that is closed, comes with no such promise. Some bytes may have moved. Do not
+ * use the stream again.
  */
 @SuppressWarnings("unused")
 public interface RandomAccessData {
@@ -104,6 +110,9 @@ public interface RandomAccessData {
         }
 
         final var len = Math.min(maxLength, length() - offset);
+        if (len > 0) {
+            Objects.checkFromIndexSize(dstOffset, len, (long) dst.length);
+        }
         for (int i = 0; i < len; i++) {
             dst[dstOffset + i] = getByte(offset + i);
         }
@@ -149,16 +158,18 @@ public interface RandomAccessData {
     ///
     default int putBytes(final long offset, @NonNull final ByteBuffer src) {
         checkOffset(offset);
-        if (offset + src.remaining() > length()) {
+        if (src.remaining() > length() - offset) {
             throw new BufferOverflowException();
         }
 
-        int pos = 0;
-        while (src.hasRemaining()) {
-            putByte(offset + pos, src.get());
-            pos++;
+        // Read by index and move the source's position last, so that a failed write leaves it where it was.
+        final int srcPos = src.position();
+        final int len = src.remaining();
+        for (int i = 0; i < len; i++) {
+            putByte(offset + i, src.get(srcPos + i));
         }
-        return pos;
+        src.position(srcPos + len);
+        return len;
     }
 
     ///

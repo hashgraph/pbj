@@ -752,6 +752,14 @@ public sealed class BufferedData
      * {@inheritDoc}
      */
     @Override
+    public boolean isReadOnly() {
+        return buffer.isReadOnly();
+    }
+
+    /**
+     * {@inheritDoc}
+     */
+    @Override
     public void writeByte(final byte b) {
         buffer.put(b);
     }

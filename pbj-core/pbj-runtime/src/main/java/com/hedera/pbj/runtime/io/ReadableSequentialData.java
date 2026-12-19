@@ -11,6 +11,8 @@ import java.io.UncheckedIOException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.ReadOnlyBufferException;
+import java.util.Objects;
 
 /**
  * A {@link SequentialData} which may be read. This interface is suitable for reading data from a stream or buffer.
@@ -21,6 +23,11 @@ import java.nio.ByteOrder;
  * implementation of {@link #readByte()} that reads a byte from the current {@link #position()} and increments the
  * {@link #position()} by 1. All other read methods have a default implementation based on {@link #readByte()}.
  * Implementations of this interface may choose to reimplement those methods to be more efficient as needed.
+ *
+ * <p><b>When a copy fails.</b> A copy method checks its arguments, the room, and whether the destination is read-only
+ * before it moves anything. If a check fails, the method throws and nothing changes. An error in the middle of a copy,
+ * such as an I/O error or a destination that is closed, comes with no such promise. Some bytes may have moved. Do not
+ * use the stream again.
  */
 public interface ReadableSequentialData extends SequentialData {
 
@@ -52,11 +59,8 @@ public interface ReadableSequentialData extends SequentialData {
      * The {@link #position()} will be incremented by the number of bytes read. If no bytes are available in the
      * sequence, then 0 is returned.
      *
-     * <p>The {@code dst} array may be partially written to at the time that any of the declared exceptions are thrown.
-     *
-     * <p>Bytes are read from the sequence one at a time. If there are not {@code length} bytes remaining in this
-     * sequence, then a {@link BufferUnderflowException} will be thrown. The {@link #position()} will be
-     * incremented by the number of bytes read prior to the exception.
+     * <p>The {@code dst} array may be partially written to when an error, such as an I/O error, happens in the middle of
+     * the copy.
      *
      * @param dst The destination array. Cannot be null.
      * @throws NullPointerException if {@code dst} is null
@@ -74,11 +78,8 @@ public interface ReadableSequentialData extends SequentialData {
      * {@code offset} of the array. The {@link #position()} will be incremented by the number of bytes read. If no
      * bytes are available in the sequence, then 0 is returned.
      *
-     * <p>The {@code dst} array may be partially written to at the time that any of the declared exceptions are thrown.
-     *
-     * <p>Bytes are read from the sequence one at a time. If there are not {@code length} bytes remaining in this
-     * sequence, then a {@link BufferUnderflowException} will be thrown. The {@link #position()} will be
-     * incremented by the number of bytes read prior to the exception.
+     * <p>The {@code dst} array may be partially written to when an error, such as an I/O error, happens in the middle of
+     * the copy.
      *
      * @param dst The array into which bytes are to be written
      * @param offset The offset within the {@code dst} array of the first byte to be written; must be non-negative and
@@ -102,6 +103,9 @@ public interface ReadableSequentialData extends SequentialData {
         // because, for streams, we cannot determine ahead of time the total number of available bytes, so we must
         // continue to check as we process each byte. This is not efficient for buffers.
         final var length = Math.min(maxLength, remaining());
+        if (length > 0) {
+            Objects.checkFromIndexSize(offset, length, (long) dst.length);
+        }
         final var maxIndex = offset + length;
         long bytesRead = 0;
         for (int i = offset; i < maxIndex; i++) {
@@ -124,14 +128,12 @@ public interface ReadableSequentialData extends SequentialData {
      * and the {@link #position()} of this sequence will both be incremented by the number of bytes read. If no bytes
      * are available in the sequence, then 0 is returned.
      *
-     * <p>The {@code dst} buffer may be partially written to at the time that any of the declared exceptions are thrown.
-     *
-     * <p>Bytes are read from the sequence one at a time. If there are not {@code length} bytes remaining in this
-     * sequence, then a {@link BufferUnderflowException} will be thrown. The {@link #position()} will be
-     * incremented by the number of bytes read prior to the exception.
+     * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
+     * of the copy.
      *
      * @param dst The destination {@link ByteBuffer}
      * @throws NullPointerException If {@code dst} is null
+     * @throws ReadOnlyBufferException If {@code dst} is read-only
      * @throws UncheckedIOException If an I/O error occurs
      * @return The number of bytes read actually read and placed into {@code dst}
      */
@@ -140,6 +142,10 @@ public interface ReadableSequentialData extends SequentialData {
         // because, for streams, we cannot determine ahead of time the total number of available bytes, so we must
         // continue to check as we process each byte. This is not efficient for buffers.
         final var len = dst.remaining();
+        // This sequence may be a stream, which can't take a byte back, so find out if dst is read-only before reading.
+        if (dst.isReadOnly()) {
+            throw new ReadOnlyBufferException();
+        }
         long bytesRead = 0;
         for (int i = 0; i < len; i++) {
             if (!hasRemaining()) return i;
@@ -161,13 +167,11 @@ public interface ReadableSequentialData extends SequentialData {
      * position and the {@link #position()} of this sequence will both be incremented by the number of bytes read. If
      * no bytes are available in the sequence, then 0 is returned.
      *
-     * <p>The {@code dst} buffer may be partially written to at the time that any of the declared exceptions are thrown.
-     *
-     * <p>Bytes are read from the sequence one at a time. If there are not {@code length} bytes remaining in this
-     * sequence, then a {@link BufferUnderflowException} will be thrown. The {@link #position()} will be
-     * incremented by the number of bytes read prior to the exception.
+     * <p>The {@code dst} buffer may be partially written to when an error, such as an I/O error, happens in the middle
+     * of the copy.
      *
      * @param dst The destination {@link BufferedData}
+     * @throws ReadOnlyBufferException If {@code dst} is read-only
      * @throws UncheckedIOException If an I/O error occurs
      * @return The number of bytes read actually read and placed into {@code dst}
      */
@@ -176,6 +180,10 @@ public interface ReadableSequentialData extends SequentialData {
         // because, for streams, we cannot determine ahead of time the total number of available bytes, so we must
         // continue to check as we process each byte. This is not efficient for buffers.
         final var len = dst.remaining();
+        // This sequence may be a stream, which can't take a byte back, so find out if dst is read-only before reading.
+        if (dst.isReadOnly()) {
+            throw new ReadOnlyBufferException();
+        }
         long bytesRead = 0;
         for (int i = 0; i < len; i++) {
             if (!hasRemaining()) return i;

@@ -105,7 +105,8 @@ public abstract class RandomAccessTestBase extends ReadableTestBase {
         final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
         final byte[] dst = new byte[8];
         Arrays.fill(dst, (byte) 0);
-        assertThat(buf.getBytes(3, dst, 0, 6)).isEqualTo(5);
+        // Only the five bytes that are there must fit dst
+        assertThat(buf.getBytes(3, dst, 0, 9)).isEqualTo(5);
         assertThat(dst).isEqualTo(new byte[] {3, 4, 5, 6, 7, 0, 0, 0});
     }
 
@@ -116,6 +117,7 @@ public abstract class RandomAccessTestBase extends ReadableTestBase {
         Arrays.fill(dst, (byte) 0);
         assertThatThrownBy(() -> buf.getBytes(4, dst, 6, 4))
                 .isInstanceOfAny(IndexOutOfBoundsException.class, BufferOverflowException.class);
+        assertThat(dst).containsOnly(0);
     }
 
     @ParameterizedTest

@@ -89,8 +89,9 @@ public abstract class RandomAccessWriteTestBase {
     void testPutBytesBufferedDataOverflows() {
         final byte[] arr = new byte[] {0, 0, 0, 0, 0, 0, 0, 0};
         final RandomAccessData out = randomAccessData(arr);
-        final BufferedData data = BufferedData.wrap(new byte[] {0, 1, 2, 3, 4, 5});
+        final BufferedData data = BufferedData.wrap(new byte[] {1, 2, 3, 4, 5, 6});
         assertThrows(BufferOverflowException.class, () -> out.putBytes(3, data));
+        assertArrayEquals(new byte[8], arr);
         assertDoesNotThrow(() -> out.putBytes(1, data));
     }
 
@@ -130,24 +131,33 @@ public abstract class RandomAccessWriteTestBase {
     void testPutBytesMemoryDataOverflows() {
         final byte[] arr = new byte[] {0, 0, 0, 0, 0, 0, 0, 0};
         final RandomAccessData out = randomAccessData(arr);
-        final MemoryData data = MemoryData.wrap(new byte[] {0, 1, 2, 3, 4, 5});
+        final MemoryData data = MemoryData.wrap(new byte[] {1, 2, 3, 4, 5, 6});
         assertThrows(BufferOverflowException.class, () -> out.putBytes(3, data));
+        assertArrayEquals(new byte[8], arr);
         assertDoesNotThrow(() -> out.putBytes(1, data));
     }
 
     @Test
     void testPutBytesOverflows() {
-        final RandomAccessData out = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        final byte[] arr = new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        final RandomAccessData out = randomAccessData(arr);
         assertThrows(BufferOverflowException.class, () -> out.putBytes(8, new byte[] {1, 1, 1, 1}));
-        assertThrows(BufferOverflowException.class, () -> out.putBytes(8, ByteBuffer.wrap(new byte[] {1, 1, 1, 1})));
+        final ByteBuffer data = ByteBuffer.wrap(new byte[] {1, 1, 1, 1}).position(1);
+        assertThrows(BufferOverflowException.class, () -> out.putBytes(8, data));
+        assertEquals(1, data.position()); // unchanged
+        assertEquals(4, data.limit()); // unchanged
+        assertThrows(RuntimeException.class, () -> out.putBytes(0, new byte[] {1, 1, 1, 1}, 2, 3));
+        assertArrayEquals(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, arr);
     }
 
     @Test
     void testPutBytesOverflowsWithSlice() {
-        final RandomAccessData out = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        final byte[] arr = new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        final RandomAccessData out = randomAccessData(arr);
         assertEquals(4, out.putBytes(4, new byte[] {1, 1, 1, 1}));
         assertEquals(4, out.slice(6, 4).putBytes(0, new byte[] {1, 1, 1, 1}));
-        assertThrows(BufferOverflowException.class, () -> out.slice(7, 3).putBytes(0, new byte[] {1, 1, 1, 1}));
+        assertThrows(BufferOverflowException.class, () -> out.slice(7, 3).putBytes(0, new byte[] {2, 2, 2, 2}));
+        assertArrayEquals(new byte[] {0, 1, 2, 3, 1, 1, 1, 1, 1, 1}, arr);
     }
 
     @Test
@@ -162,9 +172,11 @@ public abstract class RandomAccessWriteTestBase {
 
     @Test
     void bytesWriteOverflowsTest() {
-        final RandomAccessData out = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+        final byte[] arr = new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+        final RandomAccessData out = randomAccessData(arr);
         final Bytes data = Bytes.wrap(new byte[] {15, 16, 17});
         assertThrows(BufferOverflowException.class, () -> data.writeTo(out, 8));
+        assertArrayEquals(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, arr);
     }
 
     abstract class BufferedSequentialDataWriteTest {
@@ -207,15 +219,19 @@ public abstract class RandomAccessWriteTestBase {
 
         @Test
         void writeOverflowsTest() {
-            final RandomAccessData out = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+            final byte[] arr = new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+            final RandomAccessData out = randomAccessData(arr);
             assertThrows(BufferOverflowException.class, () -> data.writeTo(out, 8));
+            assertArrayEquals(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, arr);
         }
 
         @Test
         void writeWithPosOverflowsTest() {
-            final RandomAccessData out = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+            final byte[] arr = new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+            final RandomAccessData out = randomAccessData(arr);
             data.position(1); // this should be ignored
             assertThrows(BufferOverflowException.class, () -> data.writeTo(out, 8));
+            assertArrayEquals(new byte[] {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, arr);
             assertDoesNotThrow(() -> data.writeTo(out, 7));
         }
 
