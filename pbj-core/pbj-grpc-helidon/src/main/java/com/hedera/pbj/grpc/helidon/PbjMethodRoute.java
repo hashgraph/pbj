@@ -3,8 +3,11 @@ package com.hedera.pbj.grpc.helidon;
 
 import static java.util.Objects.requireNonNull;
 
+import com.hedera.pbj.grpc.common.server.GrpcRouter;
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
 import edu.umd.cs.findbugs.annotations.NonNull;
+import edu.umd.cs.findbugs.annotations.Nullable;
 import io.helidon.http.HttpPrologue;
 import io.helidon.http.PathMatcher;
 import io.helidon.http.PathMatchers;
@@ -12,6 +15,8 @@ import io.helidon.metrics.api.Counter;
 import io.helidon.metrics.api.MeterRegistry;
 import io.helidon.metrics.api.Metrics;
 import io.helidon.metrics.api.Tag;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * Represents a route in a {@link PbjRouting} that corresponds to a specific gRPC service method. An
@@ -60,6 +65,10 @@ final class PbjMethodRoute extends PbjRoute {
 
     @NonNull
     private final Counter deadlineExceededCounter;
+
+    /** The route for the shared server call core, for the last maximum message size requested. */
+    @Nullable
+    private volatile GrpcRouter.Route grpcRoute;
 
     /**
      * Constructor
@@ -157,10 +166,29 @@ final class PbjMethodRoute extends PbjRoute {
         return service;
     }
 
-    /** The {@link PbjGrpcServiceConfig} for this route. */
+    /**
+     * Get the route of this method for the shared server call core ({@code GrpcServerCall}), with options taken from
+     * the {@link PbjGrpcServiceConfig} and the server's maximum message size.
+     *
+     * @param maxMessageSizeBytes the maximum size of a request message
+     * @return the route, cached across calls
+     */
     @NonNull
-    PbjGrpcServiceConfig serviceConfig() {
-        return serviceConfig;
+    GrpcRouter.Route grpcRoute(final int maxMessageSizeBytes) {
+        GrpcRouter.Route route = grpcRoute;
+        if (route == null || route.options().maxMessageSizeBytes() != maxMessageSizeBytes) {
+            // The default config's accept encodings are a live view of the registered decompressors. Keep them live.
+            final Set<String> acceptEncodings =
+                    serviceConfig.acceptEncodings() == PbjGrpcServiceConfig.DEFAULT.acceptEncodings()
+                            ? GrpcServiceOptions.DEFAULT.acceptEncodings()
+                            : serviceConfig.acceptEncodings();
+            final GrpcServiceOptions options = new GrpcServiceOptions(
+                    serviceConfig.encoding(), acceptEncodings, maxMessageSizeBytes, Map.of(), null);
+            // A race creates an equal route twice, which is harmless.
+            route = new GrpcRouter.Route(service, method, options, service.fullName(), method.name());
+            grpcRoute = route;
+        }
+        return route;
     }
 
     /** The full path, such as `/example.HelloService/SayHello`. */

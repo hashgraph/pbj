@@ -493,15 +493,14 @@ class PbjTest {
                 public Pipeline<? super Bytes> open(
                         Method method, RequestOptions options, Pipeline<? super Bytes> replies) {
                     final boolean blockCleanup = openedCalls.incrementAndGet() == 1;
-                    return new Pipeline<>() {
+                    // The client has half-closed before the deadline, so the deadline's cleanup is the
+                    // cancellation of the response subscription.
+                    replies.onSubscribe(new Flow.Subscription() {
                         @Override
-                        public void onSubscribe(Flow.Subscription subscription) {}
+                        public void request(long n) {}
 
                         @Override
-                        public void onNext(Bytes item) {}
-
-                        @Override
-                        public void onError(Throwable throwable) {
+                        public void cancel() {
                             if (blockCleanup) {
                                 cleanupEntered.countDown();
                                 try {
@@ -513,6 +512,16 @@ class PbjTest {
                                 }
                             }
                         }
+                    });
+                    return new Pipeline<>() {
+                        @Override
+                        public void onSubscribe(Flow.Subscription subscription) {}
+
+                        @Override
+                        public void onNext(Bytes item) {}
+
+                        @Override
+                        public void onError(Throwable throwable) {}
 
                         @Override
                         public void onComplete() {}
@@ -612,7 +621,9 @@ class PbjTest {
                     stub.sayHello(SIMPLE_REQUEST);
                     fail("An exception should have been thrown");
                 } catch (StatusRuntimeException e) {
-                    assertThat(e.getStatus().getCode().value()).isEqualTo(GrpcStatus.INTERNAL.ordinal());
+                    // The response headers were already sent, so the failure is reported in normal trailers. (The
+                    // client used to see INTERNAL, from the malformed Trailers-Only frame sent after the headers.)
+                    assertThat(e.getStatus().getCode().value()).isEqualTo(GrpcStatus.UNKNOWN.ordinal());
                 }
             }
         }

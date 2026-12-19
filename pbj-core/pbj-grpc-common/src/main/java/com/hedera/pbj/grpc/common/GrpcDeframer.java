@@ -63,6 +63,7 @@ public final class GrpcDeframer {
     }
 
     private final int maxMessageSizeBytes;
+    private final GrpcStatus oversizeStatus;
     private final MessageConsumer onMessage;
     private final ArrayInput arrayInput = new ArrayInput();
 
@@ -110,10 +111,26 @@ public final class GrpcDeframer {
      * @param onMessage receives the compression flag and immutable payload of each complete message
      */
     public GrpcDeframer(final int maxMessageSizeBytes, @NonNull final MessageConsumer onMessage) {
+        this(maxMessageSizeBytes, GrpcStatus.INVALID_ARGUMENT, onMessage);
+    }
+
+    /**
+     * Creates a deframer that exposes wire payloads before decompression, failing messages larger than the maximum
+     * with the given status.
+     *
+     * @param maxMessageSizeBytes maximum wire payload size
+     * @param oversizeStatus the status of the {@link GrpcException} thrown for a message larger than the maximum
+     * @param onMessage receives the compression flag and immutable payload of each complete message
+     */
+    public GrpcDeframer(
+            final int maxMessageSizeBytes,
+            @NonNull final GrpcStatus oversizeStatus,
+            @NonNull final MessageConsumer onMessage) {
         if (maxMessageSizeBytes < 0) {
             throw new IllegalArgumentException("maxMessageSizeBytes must not be negative");
         }
         this.maxMessageSizeBytes = maxMessageSizeBytes;
+        this.oversizeStatus = requireNonNull(oversizeStatus);
         this.onMessage = requireNonNull(onMessage);
     }
 
@@ -178,8 +195,7 @@ public final class GrpcDeframer {
                                 | ((long) partReadLengthBytes[2] & 0xFF) << 8
                                 | ((long) partReadLengthBytes[3] & 0xFF);
                         if (length > maxMessageSizeBytes) {
-                            throw new GrpcException(
-                                    GrpcStatus.INVALID_ARGUMENT, "Message size exceeds maximum allowed size");
+                            throw new GrpcException(oversizeStatus, "Message size exceeds maximum allowed size");
                         }
 
                         // In this case we have a request with no message, like an empty unary request

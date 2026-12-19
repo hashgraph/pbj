@@ -1,38 +1,33 @@
 // SPDX-License-Identifier: Apache-2.0
 package com.hedera.pbj.grpc.helidon;
 
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_JSON;
 import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_PROTO;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT_JSON;
-import static com.hedera.pbj.runtime.grpc.ServiceInterface.RequestOptions.APPLICATION_GRPC_WEB_TEXT_PROTO;
 import static java.lang.System.Logger.Level.DEBUG;
 import static java.lang.System.Logger.Level.INFO;
 import static java.util.Objects.requireNonNull;
 
-import com.hedera.pbj.grpc.common.Base64ChunkDecoder;
-import com.hedera.pbj.grpc.common.GrpcDeframer;
 import com.hedera.pbj.grpc.common.GrpcFramer;
 import com.hedera.pbj.grpc.common.compression.GrpcCompressionRegistry;
+import com.hedera.pbj.grpc.common.server.GrpcRequestOptions;
+import com.hedera.pbj.grpc.common.server.GrpcServerHeaders;
+import com.hedera.pbj.grpc.common.server.SerializedRequestPipeline;
+import com.hedera.pbj.grpc.common.server.UnsupportedContentTypeException;
+import com.hedera.pbj.grpc.common.web.GrpcWebCodec;
+import com.hedera.pbj.grpc.common.web.GrpcWebCors;
+import com.hedera.pbj.grpc.common.web.GrpcWebLimits;
+import com.hedera.pbj.grpc.common.web.GrpcWebNegotiation;
 import com.hedera.pbj.grpc.helidon.config.PbjConfig;
 import com.hedera.pbj.runtime.grpc.GrpcCompression;
 import com.hedera.pbj.runtime.grpc.GrpcException;
 import com.hedera.pbj.runtime.grpc.GrpcStatus;
 import com.hedera.pbj.runtime.grpc.Pipeline;
 import com.hedera.pbj.runtime.grpc.ServiceInterface;
-import com.hedera.pbj.runtime.grpc.ServiceInterface.MethodType;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import edu.umd.cs.findbugs.annotations.Nullable;
 import io.helidon.common.context.Context;
 import io.helidon.common.context.Contexts;
-import io.helidon.common.media.type.MediaType;
-import io.helidon.common.uri.UriEncoding;
-import io.helidon.http.Header;
-import io.helidon.http.HeaderName;
 import io.helidon.http.HeaderNames;
-import io.helidon.http.HttpMediaType;
 import io.helidon.http.Status;
 import io.helidon.webserver.http.HttpRules;
 import io.helidon.webserver.http.HttpService;
@@ -42,26 +37,20 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.UncheckedIOException;
-import java.net.URI;
-import java.nio.charset.StandardCharsets;
 import java.time.Duration;
-import java.util.Base64;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
-import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Flow;
-import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReentrantLock;
-import java.util.stream.Collectors;
 
 /**
  * Serves a PBJ {@link ServiceInterface} over <a href="https://github.com/grpc/grpc/blob/master/doc/PROTOCOL-WEB.md">
@@ -109,65 +98,31 @@ public final class PbjGrpcWebService implements HttpService {
     private static final System.Logger LOGGER = System.getLogger(PbjGrpcWebService.class.getName());
 
     /** The request headers browsers are allowed to send by default, see {@link Builder#allowedHeaders}. */
-    public static final List<String> DEFAULT_ALLOWED_HEADERS =
-            List.of("content-type", "x-grpc-web", "x-user-agent", "grpc-timeout");
+    public static final List<String> DEFAULT_ALLOWED_HEADERS = GrpcWebCors.DEFAULT_ALLOWED_HEADERS;
 
     /** Allows any origin when passed to {@link Builder#allowedOrigins(String...)}. */
-    public static final String ANY_ORIGIN = "*";
-
-    /** The response headers browser code may read. */
-    private static final String EXPOSED_HEADERS = "grpc-status, grpc-message";
-
-    private static final String ALLOWED_METHODS = "POST, OPTIONS";
-
-    /** How long browsers may cache a preflight response, in seconds. */
-    private static final String PREFLIGHT_MAX_AGE = "86400";
+    public static final String ANY_ORIGIN = GrpcWebCors.ANY_ORIGIN;
 
     private static final int READ_BUFFER_SIZE = 8192;
     private static final long RESPONSE_LOCK_WAIT_MILLIS = 100;
     private static final long RESPONSE_FINISH_WAIT_MILLIS = 1000;
-    private static final Set<String> TRANSPORT_HEADERS = Set.of(
-            "connection",
-            "keep-alive",
-            "proxy-authenticate",
-            "proxy-authorization",
-            "te",
-            "trailer",
-            "transfer-encoding",
-            "upgrade",
-            "host",
-            "origin",
-            "content-type",
-            "content-length",
-            "accept",
-            "accept-encoding",
-            "accept-language",
-            "referer",
-            "user-agent",
-            "x-grpc-web",
-            "x-user-agent");
 
     private final ServiceInterface service;
     private final PbjGrpcServiceConfig serviceConfig;
     private final int maxMessageSizeBytes;
-    private final Set<String> allowedOrigins;
-    private final String allowedHeaders;
-    private final long defaultTimeoutNanos;
-    private final long maxTimeoutNanos;
-    private final Semaphore concurrentCalls;
-    private final boolean forwardCookies;
+    private final GrpcWebCors cors;
+    private final GrpcWebLimits limits;
+    private final GrpcWebLimits.Admission admission;
 
     private PbjGrpcWebService(@NonNull final Builder builder) {
         GrpcCompressionRegistry.initialize();
         this.service = builder.service;
         this.serviceConfig = builder.serviceConfig;
         this.maxMessageSizeBytes = builder.maxMessageSizeBytes;
-        this.allowedOrigins = Set.copyOf(builder.allowedOrigins);
-        this.allowedHeaders = String.join(", ", builder.allowedHeaders);
-        this.defaultTimeoutNanos = builder.defaultTimeout.toNanos();
-        this.maxTimeoutNanos = builder.maxTimeout.toNanos();
-        this.concurrentCalls = new Semaphore(builder.maxConcurrentCalls);
-        this.forwardCookies = builder.forwardCookies;
+        this.cors = GrpcWebCors.of(builder.allowedOrigins, builder.allowedHeaders);
+        this.limits = new GrpcWebLimits(
+                builder.defaultTimeout, builder.maxTimeout, builder.maxConcurrentCalls, builder.forwardCookies);
+        this.admission = limits.newAdmission();
     }
 
     /**
@@ -202,38 +157,13 @@ public final class PbjGrpcWebService implements HttpService {
         }
     }
 
-    /** Answers a CORS preflight request. */
+    /** Answers a CORS preflight request, as decided by the shared {@link GrpcWebCors}. */
     private void preflight(@NonNull final ServerRequest req, @NonNull final ServerResponse res) {
-        addVaryOrigin(res);
-        final Optional<String> origin = req.headers().first(HeaderNames.ORIGIN);
-        if (origin.isEmpty() || !isAllowedOrigin(origin.get())) {
-            res.status(Status.FORBIDDEN_403).send();
-            return;
-        }
-        addCorsHeaders(origin.get(), res);
-        res.header(HeaderNames.ACCESS_CONTROL_ALLOW_METHODS, ALLOWED_METHODS);
-        res.header(HeaderNames.ACCESS_CONTROL_ALLOW_HEADERS, allowedHeaders);
-        res.header(HeaderNames.ACCESS_CONTROL_MAX_AGE, PREFLIGHT_MAX_AGE);
-        res.status(Status.NO_CONTENT_204).send();
-    }
-
-    private boolean isAllowedOrigin(@NonNull final String origin) {
-        return allowedOrigins.contains(ANY_ORIGIN) || allowedOrigins.contains(origin);
-    }
-
-    private void addCorsHeaders(@NonNull final String origin, @NonNull final ServerResponse res) {
-        if (allowedOrigins.contains(ANY_ORIGIN)) {
-            res.header(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, ANY_ORIGIN);
-        } else {
-            res.header(HeaderNames.ACCESS_CONTROL_ALLOW_ORIGIN, origin);
-        }
-        res.header(HeaderNames.ACCESS_CONTROL_EXPOSE_HEADERS, EXPOSED_HEADERS);
-    }
-
-    private void addVaryOrigin(@NonNull final ServerResponse res) {
-        if (!allowedOrigins.isEmpty() && !allowedOrigins.contains(ANY_ORIGIN)) {
-            res.header(HeaderNames.VARY, HeaderNames.ORIGIN.defaultCase());
-        }
+        final int status = cors.preflight(
+                req.headers().first(HeaderNames.ORIGIN).orElse(null),
+                (name, value) -> res.header(HeaderNames.create(name), value));
+        res.status(status == GrpcWebCors.PREFLIGHT_ALLOWED ? Status.NO_CONTENT_204 : Status.FORBIDDEN_403)
+                .send();
     }
 
     /**
@@ -289,13 +219,11 @@ public final class PbjGrpcWebService implements HttpService {
         /** Handles the call on the request thread, returning once the response is complete. */
         void handle() {
             route.requestCounter().increment();
-            addVaryOrigin(res);
-            req.headers()
-                    .first(HeaderNames.ORIGIN)
-                    .filter(PbjGrpcWebService.this::isAllowedOrigin)
-                    .ifPresent(origin -> addCorsHeaders(origin, res));
+            cors.callHeaders(
+                    req.headers().first(HeaderNames.ORIGIN).orElse(null),
+                    (name, value) -> res.header(HeaderNames.create(name), value));
 
-            if (!concurrentCalls.tryAcquire()) {
+            if (!admission.tryAcquire()) {
                 fail(new GrpcException(GrpcStatus.RESOURCE_EXHAUSTED, "Too many concurrent gRPC-Web calls"));
                 finishResponse();
                 return;
@@ -309,7 +237,7 @@ public final class PbjGrpcWebService implements HttpService {
 
         private void taskFinished() {
             if (activeTasks.decrementAndGet() == 0) {
-                concurrentCalls.release();
+                admission.release();
             }
         }
 
@@ -336,19 +264,11 @@ public final class PbjGrpcWebService implements HttpService {
         private void handleAdmitted() {
             final GrpcCompression.Decompressor decompressor;
             try {
-                requestContentType = negotiateRequestContentType();
-                contentType = negotiateResponseContentType();
-                final MethodType methodType = route.method().type();
-                if (methodType == ServiceInterface.MethodType.CLIENT_STREAMING
-                        || methodType == ServiceInterface.MethodType.BIDI_STREAMING) {
-                    throw new GrpcException(
-                            GrpcStatus.UNIMPLEMENTED,
-                            "gRPC-Web does not support client streaming method "
-                                    + route.method().name());
-                }
+                negotiateContentTypes();
+                GrpcWebNegotiation.checkMethodType(route.method());
                 decompressor = negotiateDecompressor();
-                outgoingEncoding = GrpcCompression.determineCompressorName(
-                        headerValues(GrpcHeaders.GRPC_ACCEPT_ENCODING), serviceConfig.encoding());
+                outgoingEncoding = GrpcServerHeaders.responseEncoding(
+                        new HelidonRequestHeaders(req.headers()), serviceConfig.encoding());
                 deadline = deadline();
             } catch (final GrpcException e) {
                 route.failedGrpcRequestCounter().increment();
@@ -458,25 +378,22 @@ public final class PbjGrpcWebService implements HttpService {
                 @NonNull final GrpcCompression.Decompressor decompressor)
                 throws IOException {
             final Bytes[] message = new Bytes[1];
-            final GrpcDeframer deframer = new GrpcDeframer(maxMessageSizeBytes, decompressor, payload -> {
-                if (message[0] != null) {
-                    throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Expected exactly one request message");
-                }
-                message[0] = payload;
-            });
+            final GrpcWebCodec.Decoder decoder =
+                    new GrpcWebCodec.Decoder(requestTextMode, maxMessageSizeBytes, decompressor, payload -> {
+                        if (message[0] != null) {
+                            throw new GrpcException(
+                                    GrpcStatus.INVALID_ARGUMENT, "Expected exactly one request message");
+                        }
+                        message[0] = payload;
+                    });
             final byte[] buffer = new byte[READ_BUFFER_SIZE];
-            try (Base64ChunkDecoder base64 = requestTextMode ? new Base64ChunkDecoder() : null) {
-                boolean reachedEnd = false;
+            boolean reachedEnd = false;
+            try {
                 try (InputStream in = req.content().inputStream()) {
                     try {
                         int read = 0;
                         while (!isCompleted() && (read = in.read(buffer)) != -1) {
-                            if (base64 == null) {
-                                deframer.add(buffer, 0, read);
-                            } else {
-                                final byte[] decoded = base64.decode(buffer, 0, read);
-                                deframer.add(decoded, 0, decoded.length);
-                            }
+                            decoder.add(buffer, 0, read);
                         }
                         reachedEnd = read == -1 && !isCompleted();
                     } catch (final IOException | RuntimeException | Error e) {
@@ -485,14 +402,17 @@ public final class PbjGrpcWebService implements HttpService {
                         fail(e);
                         throw e;
                     }
-                } finally {
-                    if (base64 != null && !reachedEnd) {
-                        base64.abort();
-                    }
+                }
+                if (reachedEnd) {
+                    decoder.finish();
+                }
+            } finally {
+                if (!reachedEnd) {
+                    decoder.abort();
                 }
             }
             if (!isCompleted()) {
-                if (deframer.isMidMessage() || message[0] == null) {
+                if (message[0] == null) {
                     throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, "Missing or truncated request message");
                 }
                 requests.onNext(message[0]);
@@ -519,98 +439,49 @@ public final class PbjGrpcWebService implements HttpService {
             return false;
         }
 
-        @NonNull
-        private String negotiateRequestContentType() throws UnsupportedContentTypeException {
+        /**
+         * Negotiate the request and response content types with the rules shared by every gRPC-Web transport. The
+         * response keeps the request's protobuf or JSON codec; only its transfer mode follows the Accept header.
+         */
+        private void negotiateContentTypes() {
             final String ct = req.headers()
                     .contentType()
                     .map(type -> type.mediaType().text())
                     .orElse("");
-            requestTextMode = ct.startsWith(APPLICATION_GRPC_WEB_TEXT);
-            return switch (ct) {
-                case APPLICATION_GRPC_WEB, APPLICATION_GRPC_WEB_PROTO -> APPLICATION_GRPC_WEB_PROTO;
-                case APPLICATION_GRPC_WEB_TEXT, APPLICATION_GRPC_WEB_TEXT_PROTO -> APPLICATION_GRPC_WEB_TEXT_PROTO;
-                case APPLICATION_GRPC_WEB_JSON -> APPLICATION_GRPC_WEB_JSON;
-                case APPLICATION_GRPC_WEB_TEXT_JSON -> APPLICATION_GRPC_WEB_TEXT_JSON;
-                default -> throw new UnsupportedContentTypeException("Unsupported gRPC-Web request content type");
-            };
-        }
-
-        /** Negotiate the transfer encoding without changing the protobuf/JSON codec used by the service. */
-        @NonNull
-        private String negotiateResponseContentType() {
-            if (!req.headers().contains(HeaderNames.ACCEPT)) {
-                responseTextMode = requestTextMode;
-                return requestContentType;
+            final String accept = req.headers().contains(HeaderNames.ACCEPT)
+                    ? String.join(",", req.headers().all(HeaderNames.ACCEPT, List::of))
+                    : null;
+            final GrpcWebNegotiation negotiated = GrpcWebNegotiation.negotiate(ct, accept);
+            if (negotiated.rejectHttpStatus() == GrpcWebNegotiation.HTTP_UNSUPPORTED_MEDIA_TYPE) {
+                throw new UnsupportedContentTypeException(negotiated.rejectMessage());
             }
-            final boolean json = APPLICATION_GRPC_WEB_JSON.equals(requestContentType)
-                    || APPLICATION_GRPC_WEB_TEXT_JSON.equals(requestContentType);
-            final HttpMediaType binary =
-                    HttpMediaType.create(json ? APPLICATION_GRPC_WEB_JSON : APPLICATION_GRPC_WEB_PROTO);
-            final HttpMediaType text =
-                    HttpMediaType.create(json ? APPLICATION_GRPC_WEB_TEXT + "+json" : APPLICATION_GRPC_WEB_TEXT_PROTO);
-            final HttpMediaType preferred = requestTextMode ? text : binary;
-            final HttpMediaType alternative = requestTextMode ? binary : text;
-            final Optional<MediaType> accepted = json
-                    ? req.headers().bestAccepted(preferred, alternative)
-                    : req.headers()
-                            .bestAccepted(
-                                    preferred,
-                                    alternative,
-                                    HttpMediaType.create(APPLICATION_GRPC_WEB),
-                                    HttpMediaType.create(APPLICATION_GRPC_WEB_TEXT));
-            if (accepted.isEmpty()) {
+            requestTextMode = negotiated.textRequest();
+            requestContentType = negotiated.requestContentType();
+            if (negotiated.rejectHttpStatus() == GrpcWebNegotiation.HTTP_NOT_ACCEPTABLE) {
                 httpStatus = Status.NOT_ACCEPTABLE_406;
-                throw new GrpcException(
-                        GrpcStatus.INVALID_ARGUMENT, "No supported gRPC-Web response content type in Accept");
+                throw new GrpcException(GrpcStatus.INVALID_ARGUMENT, negotiated.rejectMessage());
             }
-            responseTextMode = accepted.get().text().startsWith(APPLICATION_GRPC_WEB_TEXT);
-            return responseTextMode ? text.text() : binary.text();
+            responseTextMode = negotiated.textResponse();
+            contentType = negotiated.contentType();
         }
 
         @NonNull
         private GrpcCompression.Decompressor negotiateDecompressor() {
-            final List<String> encodings = req.headers().contains(GrpcHeaders.GRPC_ENCODING)
-                    ? headerValues(GrpcHeaders.GRPC_ENCODING)
-                    : List.of(GrpcCompression.IDENTITY);
-            try {
-                return GrpcCompression.determineDecompressor(encodings);
-            } catch (final IllegalStateException e) {
-                throw new GrpcException(GrpcStatus.UNIMPLEMENTED, "Unsupported gRPC request encoding", e);
-            }
-        }
-
-        @NonNull
-        private List<String> headerValues(@NonNull final HeaderName name) {
-            return req.headers().contains(name) ? req.headers().get(name).allValues(true) : List.of();
+            return GrpcServerHeaders.requestDecompressor(new HelidonRequestHeaders(req.headers()));
         }
 
         /** Combines the client deadline with server-owned default and maximum lifetimes. */
         private long deadline() {
-            final OptionalLong requested = req.headers()
-                    .first(GrpcHeaders.GRPC_TIMEOUT)
-                    .map(GrpcTimeout::parseNanos)
-                    .orElse(OptionalLong.empty());
-            return System.nanoTime() + Math.min(maxTimeoutNanos, requested.orElse(defaultTimeoutNanos));
+            return System.nanoTime()
+                    + limits.effectiveTimeoutNanos(
+                            req.headers().first(GrpcHeaders.GRPC_TIMEOUT).orElse(null));
         }
 
         @NonNull
         private ServiceInterface.RequestOptions options() {
             // Preserve application metadata (including authorization), excluding transport and hop-by-hop headers.
-            final Set<String> connectionHeaders = req.headers().contains(HeaderNames.CONNECTION)
-                    ? Set.copyOf(req.headers().get(HeaderNames.CONNECTION).allValues(true).stream()
-                            .map(name -> name.toLowerCase(Locale.ROOT))
-                            .toList())
-                    : Set.of();
-            final Map<String, String> metadata = req.headers().stream()
-                    .filter(header -> {
-                        final String name = header.name().toLowerCase(Locale.ROOT);
-                        return !name.startsWith("grpc-")
-                                && !TRANSPORT_HEADERS.contains(name)
-                                && !connectionHeaders.contains(name)
-                                && (forwardCookies || !name.equals("cookie"));
-                    })
-                    .collect(Collectors.toUnmodifiableMap(
-                            header -> header.name().toLowerCase(Locale.ROOT), Header::values));
+            final Map<String, String> metadata =
+                    GrpcWebLimits.filterMetadata(new HelidonRequestHeaders(req.headers()), limits.forwardCookies());
             return new GrpcRequestOptions(
                     Optional.ofNullable(req.authority()),
                     requestContentType,
@@ -693,21 +564,11 @@ public final class PbjGrpcWebService implements HttpService {
                     res.header(HeaderNames.CONTENT_TYPE, contentType);
                     res.header(GrpcHeaders.header(grpcStatus));
                     if (grpcMessage != null) {
-                        res.header(GrpcHeaders.GRPC_MESSAGE, UriEncoding.encodeUri(grpcMessage));
+                        res.header(GrpcHeaders.GRPC_MESSAGE, GrpcWebCodec.percentEncode(grpcMessage));
                     }
                     res.send();
                 } else {
-                    final StringBuilder trailers = new StringBuilder()
-                            .append("grpc-status: ")
-                            .append(grpcStatus.ordinal())
-                            .append("\r\n");
-                    if (grpcMessage != null) {
-                        trailers.append("grpc-message: ")
-                                .append(UriEncoding.encodeUri(grpcMessage))
-                                .append("\r\n");
-                    }
-                    final Bytes payload = Bytes.wrap(trailers.toString().getBytes(StandardCharsets.US_ASCII));
-                    writeFrame(GrpcFramer.frame(GrpcFramer.TRAILERS_FLAG, payload));
+                    writeFrame(GrpcWebCodec.trailerFrame(grpcStatus, grpcMessage));
                     out.close();
                 }
             } catch (final IOException | RuntimeException e) {
@@ -742,7 +603,7 @@ public final class PbjGrpcWebService implements HttpService {
 
         /** Writes a frame to the response body, base64 encoding it in text mode, and flushes it to the client. */
         private void writeFrame(@NonNull final byte[] frame) throws IOException {
-            out.write(responseTextMode ? Base64.getEncoder().encode(frame) : frame);
+            out.write(GrpcWebCodec.encodeChunk(responseTextMode, frame));
             out.flush();
         }
 
@@ -823,13 +684,6 @@ public final class PbjGrpcWebService implements HttpService {
         }
     }
 
-    /** Thrown when the request content type is not a gRPC-Web content type. */
-    private static final class UnsupportedContentTypeException extends Exception {
-        UnsupportedContentTypeException(@NonNull final String message) {
-            super(message);
-        }
-    }
-
     /** Fluent API builder for {@link PbjGrpcWebService}. */
     public static final class Builder implements io.helidon.common.Builder<Builder, PbjGrpcWebService> {
         private final ServiceInterface service;
@@ -837,10 +691,10 @@ public final class PbjGrpcWebService implements HttpService {
         private int maxMessageSizeBytes = ServiceInterface.RequestOptions.DEFAULT_MAX_MESSAGE_SIZE_BYTES;
         private final Set<String> allowedOrigins = new LinkedHashSet<>();
         private final Set<String> allowedHeaders = new LinkedHashSet<>(DEFAULT_ALLOWED_HEADERS);
-        private Duration defaultTimeout = Duration.ofMinutes(5);
-        private Duration maxTimeout = Duration.ofHours(1);
-        private int maxConcurrentCalls = 1024;
-        private boolean forwardCookies;
+        private Duration defaultTimeout = GrpcWebLimits.DEFAULTS.defaultTimeout();
+        private Duration maxTimeout = GrpcWebLimits.DEFAULTS.maxTimeout();
+        private int maxConcurrentCalls = GrpcWebLimits.DEFAULTS.maxConcurrentCalls();
+        private boolean forwardCookies = GrpcWebLimits.DEFAULTS.forwardCookies();
 
         private Builder(@NonNull final ServiceInterface service) {
             this.service = requireNonNull(service);
@@ -897,31 +751,9 @@ public final class PbjGrpcWebService implements HttpService {
         @NonNull
         public Builder allowedOrigins(@NonNull final String... origins) {
             for (final String origin : origins) {
-                allowedOrigins.add(normalizeOrigin(requireNonNull(origin)));
+                allowedOrigins.add(GrpcWebCors.normalizeOrigin(requireNonNull(origin)));
             }
             return this;
-        }
-
-        private static String normalizeOrigin(final String origin) {
-            if (ANY_ORIGIN.equals(origin)) {
-                return origin;
-            }
-            final URI uri = URI.create(origin);
-            final String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
-            if (!(scheme.equals("http") || scheme.equals("https"))
-                    || uri.getHost() == null
-                    || uri.getUserInfo() != null
-                    || uri.getRawQuery() != null
-                    || uri.getRawFragment() != null
-                    || (uri.getRawPath() != null && !uri.getRawPath().isEmpty())
-                    || uri.getPort() > 65535) {
-                throw new IllegalArgumentException(
-                        "Expected an HTTP(S) origin without credentials, path, query or fragment");
-            }
-            final int port = uri.getPort();
-            final boolean defaultPort =
-                    port == -1 || (scheme.equals("http") && port == 80) || (scheme.equals("https") && port == 443);
-            return scheme + "://" + uri.getHost().toLowerCase(Locale.ROOT) + (defaultPort ? "" : ":" + port);
         }
 
         /** Sets the lifetime used when no valid client timeout is supplied. Defaults to five minutes.
@@ -930,7 +762,7 @@ public final class PbjGrpcWebService implements HttpService {
          */
         @NonNull
         public Builder defaultTimeout(@NonNull final Duration timeout) {
-            this.defaultTimeout = checkedTimeout(timeout);
+            this.defaultTimeout = GrpcWebLimits.checkedTimeout(timeout);
             return this;
         }
 
@@ -940,20 +772,8 @@ public final class PbjGrpcWebService implements HttpService {
          */
         @NonNull
         public Builder maxTimeout(@NonNull final Duration timeout) {
-            this.maxTimeout = checkedTimeout(timeout);
+            this.maxTimeout = GrpcWebLimits.checkedTimeout(timeout);
             return this;
-        }
-
-        private static Duration checkedTimeout(final Duration timeout) {
-            requireNonNull(timeout);
-            try {
-                if (timeout.toNanos() <= 0 || timeout.toNanos() >= Long.MAX_VALUE / 2) {
-                    throw new IllegalArgumentException("Timeout must be positive and less than 146 years");
-                }
-            } catch (final ArithmeticException e) {
-                throw new IllegalArgumentException("Timeout is too large", e);
-            }
-            return timeout;
         }
 
         /** Bounds admitted calls per service instance; excess calls fail RESOURCE_EXHAUSTED. Defaults to 1024.

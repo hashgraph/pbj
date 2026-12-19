@@ -3,17 +3,22 @@ package com.hedera.pbj.integration.test.grpc;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
+import com.hedera.pbj.grpc.common.server.GrpcServiceOptions;
 import com.hedera.pbj.grpc.helidon.PbjGrpcServiceConfig;
-import com.hedera.pbj.grpc.helidon.PbjRouting;
 import com.hedera.pbj.integration.grpc.GrpcTestUtils;
+import com.hedera.pbj.integration.grpc.GrpcTestUtils.ClientTransport;
 import com.hedera.pbj.integration.grpc.PortsAllocator;
 import com.hedera.pbj.runtime.Codec;
 import com.hedera.pbj.runtime.grpc.GrpcClient;
 import io.grpc.ManagedChannel;
 import io.grpc.ManagedChannelBuilder;
-import io.helidon.webserver.WebServer;
+import java.util.Map;
 import java.util.Set;
-import org.junit.jupiter.api.Test;
+import java.util.stream.Stream;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.MethodSource;
 import pbj.integration.tests.GreeterGrpc;
 import pbj.integration.tests.pbj.integration.tests.GreeterInterface;
 import pbj.integration.tests.pbj.integration.tests.HelloReply;
@@ -21,21 +26,37 @@ import pbj.integration.tests.pbj.integration.tests.HelloRequest;
 
 public class GrpcCompressionTest {
 
-    @Test
-    void testPbjGrpcClientCompressionWithGoogleGrpcServer() {
+    /** Create a server handle whose replies are gzip'd, and which accepts gzip'd requests. */
+    private static GrpcServerGreeterHandle gzipHandle(final PbjServerTransport pbjServer, final int port) {
+        return switch (pbjServer) {
+            case HELIDON -> new PbjGrpcServerGreeterHandle(port, new PbjGrpcServiceConfig("gzip", Set.of("gzip")));
+            case NETTY ->
+                new NettyPbjGrpcServerGreeterHandle(
+                        port,
+                        new GrpcServiceOptions(
+                                "gzip",
+                                Set.of("gzip"),
+                                GrpcServiceOptions.DEFAULT.maxMessageSizeBytes(),
+                                Map.of(),
+                                null));
+        };
+    }
+
+    static Stream<Arguments> pbjServersAndClients() {
+        return Stream.of(PbjServerTransport.values())
+                .flatMap(server -> Stream.of(ClientTransport.values()).map(client -> Arguments.of(server, client)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(ClientTransport.class)
+    void testPbjGrpcClientCompressionWithGoogleGrpcServer(final ClientTransport clientTransport) {
         try (final PortsAllocator.Port port = GrpcTestUtils.PORTS.acquire();
                 final GrpcServerGreeterHandle server = new GoogleProtobufGrpcServerGreeterHandle(port.port())) {
             server.start();
             server.setSayHello(request ->
                     HelloReply.newBuilder().message("Hello " + request.name()).build());
 
-            try (final GrpcClient grpcClient = GrpcTestUtils.createGrpcClient(
-                    port.port(),
-                    GrpcTestUtils.PROTO_OPTIONS,
-                    "gzip",
-                    Set.of("gzip"),
-                    Codec.DEFAULT_MAX_SIZE,
-                    Codec.DEFAULT_MAX_SIZE * 5)) {
+            try (final GrpcClient grpcClient = createGzipClient(clientTransport, port.port())) {
                 final GreeterInterface.GreeterClient client =
                         new GreeterInterface.GreeterClient(grpcClient, GrpcTestUtils.PROTO_OPTIONS);
 
@@ -57,20 +78,13 @@ public class GrpcCompressionTest {
         }
     }
 
-    @Test
-    void testPbjGrpcServerCompressionWithGoogleGrpcClient() {
-        WebServer server = null;
+    @ParameterizedTest
+    @EnumSource(PbjServerTransport.class)
+    void testPbjGrpcServerCompressionWithGoogleGrpcClient(final PbjServerTransport pbjServer) {
         ManagedChannel channel = null;
         try (final PortsAllocator.Port port = GrpcTestUtils.PORTS.acquire();
-                final GrpcServerGreeterHandle handle = new PbjGrpcServerGreeterHandle(port.port())) {
-            // Note that we bypass the default handle.start() and only use the ServiceInterface side of the handle
-            // because we need to modify how the PbjRouting is created:
-            server = WebServer.builder()
-                    .port(port.port())
-                    .addRouting(PbjRouting.builder().service(handle, new PbjGrpcServiceConfig("gzip", Set.of("gzip"))))
-                    .maxPayloadSize(10000)
-                    .build()
-                    .start();
+                final GrpcServerGreeterHandle handle = gzipHandle(pbjServer, port.port())) {
+            handle.start();
             handle.setSayHello(request ->
                     HelloReply.newBuilder().message("Hello " + request.name()).build());
 
@@ -91,35 +105,20 @@ public class GrpcCompressionTest {
             if (channel != null) {
                 channel.shutdown();
             }
-            if (server != null) {
-                server.stop();
-            }
         }
     }
 
-    @Test
-    void testPbjGrpcServerCompressionWithPbjClient() {
-        WebServer server = null;
+    @ParameterizedTest
+    @MethodSource("pbjServersAndClients")
+    void testPbjGrpcServerCompressionWithPbjClient(
+            final PbjServerTransport pbjServer, final ClientTransport clientTransport) {
         try (final PortsAllocator.Port port = GrpcTestUtils.PORTS.acquire();
-                final GrpcServerGreeterHandle handle = new PbjGrpcServerGreeterHandle(port.port())) {
-            // Note that we bypass the default handle.start() and only use the ServiceInterface side of the handle
-            // because we need to modify how the PbjRouting is created:
-            server = WebServer.builder()
-                    .port(port.port())
-                    .addRouting(PbjRouting.builder().service(handle, new PbjGrpcServiceConfig("gzip", Set.of("gzip"))))
-                    .maxPayloadSize(10000)
-                    .build()
-                    .start();
+                final GrpcServerGreeterHandle handle = gzipHandle(pbjServer, port.port())) {
+            handle.start();
             handle.setSayHello(request ->
                     HelloReply.newBuilder().message("Hello " + request.name()).build());
 
-            try (final GrpcClient grpcClient = GrpcTestUtils.createGrpcClient(
-                    port.port(),
-                    GrpcTestUtils.PROTO_OPTIONS,
-                    "gzip",
-                    Set.of("gzip"),
-                    Codec.DEFAULT_MAX_SIZE,
-                    Codec.DEFAULT_MAX_SIZE * 5)) {
+            try (final GrpcClient grpcClient = createGzipClient(clientTransport, port.port())) {
                 final GreeterInterface.GreeterClient client =
                         new GreeterInterface.GreeterClient(grpcClient, GrpcTestUtils.PROTO_OPTIONS);
 
@@ -131,11 +130,17 @@ public class GrpcCompressionTest {
 
                 assertEquals("Hello test name", reply.message());
             }
-
-        } finally {
-            if (server != null) {
-                server.stop();
-            }
         }
+    }
+
+    private static GrpcClient createGzipClient(final ClientTransport clientTransport, final int port) {
+        return GrpcTestUtils.createGrpcClient(
+                clientTransport,
+                port,
+                GrpcTestUtils.PROTO_OPTIONS,
+                "gzip",
+                Set.of("gzip"),
+                Codec.DEFAULT_MAX_SIZE,
+                Codec.DEFAULT_MAX_SIZE * 5);
     }
 }

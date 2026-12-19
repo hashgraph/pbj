@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 module com.hedera.pbj.integration.tests {
     requires com.hedera.pbj.grpc.client.helidon;
+    requires com.hedera.pbj.grpc.client.netty;
     requires com.hedera.pbj.runtime;
     requires com.google.common;
     requires com.google.protobuf;
