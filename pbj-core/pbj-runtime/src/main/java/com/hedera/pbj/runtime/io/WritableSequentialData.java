@@ -30,8 +30,9 @@ public interface WritableSequentialData extends SequentialData {
     void writeByte(byte b) throws BufferOverflowException, UncheckedIOException;
 
     /**
-     * Writes two bytes. Some implementations may implement this method more efficiently than two
-     * calls to {@link #writeByte(byte)} or a call to {@link #writeBytes(byte[])}.
+     * Writes two bytes at the current {@link #position()}, and then increments the {@link #position()} by two.
+     * Some implementations may implement this method more efficiently than two calls to {@link #writeByte(byte)} or
+     * a call to {@link #writeBytes(byte[])}.
      */
     default void writeByte2(byte b1, byte b2) {
         writeByte(b1);
@@ -39,8 +40,9 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Writes three bytes. Some implementations may implement this method more efficiently than three
-     * calls to {@link #writeByte(byte)} or a call to {@link #writeBytes(byte[])}.
+     * Writes three bytes at the current {@link #position()}, and then increments the {@link #position()} by three.
+     * Some implementations may implement this method more efficiently than three calls to {@link #writeByte(byte)} or
+     * a call to {@link #writeBytes(byte[])}.
      */
     default void writeByte3(byte b1, byte b2, byte b3) {
         writeByte(b1);
@@ -49,8 +51,9 @@ public interface WritableSequentialData extends SequentialData {
     }
 
     /**
-     * Writes four bytes. Some implementations may implement this method more efficiently than four
-     * calls to {@link #writeByte(byte)} or a call to {@link #writeBytes(byte[])}.
+     * Writes four bytes at the current {@link #position()}, and then increments the {@link #position()} by four.
+     * Some implementations may implement this method more efficiently than four calls to {@link #writeByte(byte)} or
+     * a call to {@link #writeBytes(byte[])}.
      */
     default void writeByte4(byte b1, byte b2, byte b3, byte b4) {
         writeByte(b1);
@@ -132,7 +135,9 @@ public interface WritableSequentialData extends SequentialData {
 
     /**
      * This method writes the entire content of the given random access object. The
-     * {@link #position()} is then incremented by {@code src.length()}.
+     * {@link #position()} is then incremented by the number of bytes written. This is {@code src.length()}, unless the
+     * write stops early, for example because a file takes no more bytes. Compare the {@link #position()} before and
+     * after the call to detect that.
      *
      * @param src The source random access object to write
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
@@ -150,11 +155,12 @@ public interface WritableSequentialData extends SequentialData {
     /**
      * This method writes the given random access object. Bytes starting from the specified
      * offset and up to offset + length are written. The {@link #position()} is then incremented
-     * by {@code length}.
+     * by the number of bytes written. This is {@code length}, unless the write stops early, for example because a file
+     * takes no more bytes. Compare the {@link #position()} before and after the call to detect that.
      *
      * @param src The source random access object to write
      * @param offset The offset of the first byte in the source object
-     * @param length The number of bytes to write
+     * @param length The number of bytes to write; must be non-negative
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
     default void writeBytes(@NonNull final RandomAccessData src, final long offset, final long length)
@@ -233,6 +239,7 @@ public interface WritableSequentialData extends SequentialData {
     /**
      * Write a string as UTF8 bytes to this {@link WritableSequentialData}. The {@link #position()} is then incremented
      * by the number of bytes written, which is the length of the string in UTF-8, not {@code value.length()}.
+     * An implementation that stores characters instead of bytes counts characters.
      *
      * @param value The string to write, can not be null
      */
