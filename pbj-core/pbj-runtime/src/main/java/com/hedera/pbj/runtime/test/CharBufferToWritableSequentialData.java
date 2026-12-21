@@ -56,7 +56,8 @@ public class CharBufferToWritableSequentialData implements WritableSequentialDat
     }
 
     /**
-     * Write a string as UTF8 bytes to this {@link WritableSequentialData}.
+     * Write the characters of a string to the {@link CharBuffer}. The {@link #position()} is then incremented by
+     * {@code value.length()}.
      *
      * @param value The string to write, can not be null
      */
