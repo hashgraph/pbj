@@ -429,6 +429,9 @@ public sealed class BufferedData
     /** {@inheritDoc} */
     @Override
     public long getBytes(final long offset, @NonNull final BufferedData dst) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         final var len = Math.min(dst.remaining(), length() - offset);
         dst.buffer.put(dst.buffer.position(), buffer, Math.toIntExact(offset), Math.toIntExact(len));
         dst.buffer.position(dst.buffer.position() + Math.toIntExact(len));
@@ -604,7 +607,25 @@ public sealed class BufferedData
 
     /** {@inheritDoc} */
     @Override
+    public long readBytes(@NonNull final WritableSequentialData dst) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
+        final var len = Math.toIntExact(Math.min(dst.remaining(), remaining()));
+        if (len == 0) return 0;
+
+        final long position = position();
+        dst.writeBytes(this, position, len);
+        position(position + len);
+        return len;
+    }
+
+    /** {@inheritDoc} */
+    @Override
     public long readBytes(@NonNull final BufferedData dst) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         final var len = Math.toIntExact(Math.min(dst.remaining(), remaining()));
         if (len == 0) return 0;
 
@@ -828,6 +849,9 @@ public sealed class BufferedData
      */
     @Override
     public void writeBytes(@NonNull final RandomAccessData src) {
+        if (src == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         if (remaining() < src.length()) {
             throw new BufferOverflowException();
         }
@@ -962,7 +986,7 @@ public sealed class BufferedData
         try {
             // Future work: both lines below are not very friendly to GC
             final WritableByteChannel channel = Channels.newChannel(outStream);
-            return channel.write(buffer.duplicate().position(0));
+            return writeAll(channel, buffer.duplicate().position(0));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -974,7 +998,8 @@ public sealed class BufferedData
         try {
             // Future work: both lines below are not very friendly to GC
             final WritableByteChannel channel = Channels.newChannel(outStream);
-            return channel.write(
+            return writeAll(
+                    channel,
                     buffer.duplicate().position(Math.toIntExact(offset)).limit(Math.toIntExact(offset + length)));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -1004,6 +1029,9 @@ public sealed class BufferedData
 
     @Override
     public long writeTo(@NonNull final RandomAccessData dst, final long dstOffset) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         return dst.putBytes(dstOffset, buffer.duplicate().position(0));
     }
 
@@ -1017,6 +1045,24 @@ public sealed class BufferedData
     }
 
     // Helper methods
+
+    /**
+     * Writes all remaining bytes of {@code src}. One call of {@code write()} may write only a part of them, for example
+     * into a file when the disk is almost full.
+     *
+     * @return the number of bytes written
+     * @throws IOException if the channel fails, or takes no more bytes
+     */
+    static long writeAll(@NonNull final WritableByteChannel channel, @NonNull final ByteBuffer src) throws IOException {
+        final long length = src.remaining();
+        do {
+            // A full pipe that doesn't block takes 0 bytes each time, so the loop would never end
+            if (channel.write(src) == 0 && src.hasRemaining()) {
+                throw new IOException("The stream takes no more bytes, " + src.remaining() + " bytes are left");
+            }
+        } while (src.hasRemaining());
+        return length;
+    }
 
     protected void validateLen(final long len) {
         if (len < 0) {

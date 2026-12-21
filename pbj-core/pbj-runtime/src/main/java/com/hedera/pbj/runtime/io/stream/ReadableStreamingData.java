@@ -5,6 +5,7 @@ import static java.util.Objects.requireNonNull;
 
 import com.hedera.pbj.runtime.io.DataEncodingException;
 import com.hedera.pbj.runtime.io.ReadableSequentialData;
+import com.hedera.pbj.runtime.io.WritableSequentialData;
 import com.hedera.pbj.runtime.io.buffer.BufferedData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.ByteArrayInputStream;
@@ -237,7 +238,27 @@ public class ReadableStreamingData implements ReadableSequentialData, Closeable 
     }
 
     @Override
+    public long readBytes(@NonNull final WritableSequentialData dst) {
+        final long len = Math.min(remaining(), dst.remaining());
+        long totalBytesRead = 0;
+        // Both sides can have more than Integer.MAX_VALUE bytes left, or not know how many they have.
+        // The destination is called even if there is nothing to copy, because it may have to throw.
+        do {
+            final int maxLength = (int) Math.min(len - totalBytesRead, Integer.MAX_VALUE);
+            final int bytesRead = dst.writeBytes(in, maxLength);
+            position += bytesRead;
+            totalBytesRead += bytesRead;
+            if (bytesRead < maxLength) {
+                // The destination has room, so the stream has ended. Don't read from it again
+                eof = true;
+            }
+        } while (totalBytesRead < len && !eof);
+        return totalBytesRead;
+    }
+
+    @Override
     public long readBytes(@NonNull final BufferedData dst) {
+        // One call is enough, because a BufferedData can't have more than Integer.MAX_VALUE bytes left
         final long len = Math.min(remaining(), dst.remaining());
         int bytesRead = dst.writeBytes(in, Math.toIntExact(len));
         position += bytesRead;

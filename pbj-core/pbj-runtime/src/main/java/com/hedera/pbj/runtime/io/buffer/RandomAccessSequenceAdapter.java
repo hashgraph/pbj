@@ -2,6 +2,7 @@
 package com.hedera.pbj.runtime.io.buffer;
 
 import com.hedera.pbj.runtime.io.ReadableSequentialData;
+import com.hedera.pbj.runtime.io.WritableSequentialData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
@@ -133,16 +134,30 @@ final class RandomAccessSequenceAdapter implements ReadableSequentialData {
     /** {@inheritDoc} */
     @Override
     public long readBytes(@NonNull final ByteBuffer dst) {
-        // False positive: duplicate code, yes, but two totally different data types that cannot reuse same code
-        //noinspection DuplicatedCode
-        final var dstPos = dst.position();
         final var length = Math.min(dst.remaining(), remaining());
-        final var finalLimit = dstPos + Math.min(length, dst.remaining());
-        dst.limit(Math.toIntExact(finalLimit));
         if (length == 0) {
             return 0;
         }
-        delegate.getBytes(start + position, dst);
+        // getBytes() takes no length, so lower the limit for the copy to stop where this sequence ends
+        final var dstLimit = dst.limit();
+        dst.limit(Math.toIntExact(dst.position() + length));
+        try {
+            delegate.getBytes(start + position, dst);
+        } finally {
+            dst.limit(dstLimit);
+        }
+        position += length;
+        return length;
+    }
+
+    /** {@inheritDoc} */
+    @Override
+    public long readBytes(@NonNull final WritableSequentialData dst) {
+        final var length = Math.min(dst.remaining(), remaining());
+        if (length == 0) {
+            return 0;
+        }
+        dst.writeBytes(delegate, start + position, length);
         position += length;
         return length;
     }
@@ -150,18 +165,7 @@ final class RandomAccessSequenceAdapter implements ReadableSequentialData {
     /** {@inheritDoc} */
     @Override
     public long readBytes(@NonNull final BufferedData dst) {
-        // False positive: duplicate code, yes, but two totally different data types that cannot reuse same code
-        //noinspection DuplicatedCode
-        final var dstPos = dst.position();
-        final var length = Math.min(dst.remaining(), remaining());
-        final var finalLimit = dstPos + Math.min(length, dst.remaining());
-        dst.limit(Math.toIntExact(finalLimit));
-        if (length == 0) {
-            return 0;
-        }
-        delegate.getBytes(start + position, dst);
-        position += length;
-        return length;
+        return readBytes((WritableSequentialData) dst);
     }
 
     /** {@inheritDoc} */

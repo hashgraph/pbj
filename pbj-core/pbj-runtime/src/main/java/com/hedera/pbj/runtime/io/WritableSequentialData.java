@@ -134,9 +134,14 @@ public interface WritableSequentialData extends SequentialData {
      * {@code src.length()}.
      *
      * @param src The source random access object to write
+     * @throws IllegalArgumentException If {@code src} is this object. To move bytes inside one object, use a method that
+     *             takes an offset and a length.
      * @throws BufferOverflowException If there is insufficient space before {@link #limit()}
      */
     default void writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
+        if (src == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         final long len = src.length();
         if (remaining() < len) {
             throw new BufferOverflowException();
@@ -181,6 +186,9 @@ public interface WritableSequentialData extends SequentialData {
      * If the end-of-stream was reached without reading data, then no change is made to the {@link #position()}
      * and 0 is returned. There is no guarantee that we will read from the stream completely, once we get to the
      * {@link #limit()}, we will read no more from the stream.
+     *
+     * <p>An implementation must keep reading until it has {@code maxLength} bytes, reaches the {@link #limit()}, or the
+     * stream ends. Callers take a smaller count as the end of the stream if there is still room before the limit.
      *
      * @param src The source {@link java.io.InputStream} to read bytes from
      * @param maxLength The maximum number of bytes to read from the {@link java.io.InputStream}. If the

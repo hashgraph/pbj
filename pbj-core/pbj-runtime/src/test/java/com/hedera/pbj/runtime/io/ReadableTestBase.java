@@ -8,6 +8,7 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.hedera.pbj.runtime.io.buffer.BufferedData;
 import com.hedera.pbj.runtime.io.buffer.Bytes;
+import com.hedera.pbj.runtime.io.buffer.MemoryData;
 import com.hedera.pbj.runtime.io.buffer.RandomAccessData;
 import com.hedera.pbj.runtime.io.stream.ReadableStreamingData;
 import edu.umd.cs.findbugs.annotations.NonNull;
@@ -225,10 +226,16 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes using a ByteBuffer, then we get nothing read
             final var byteBuffer = ByteBuffer.allocate(10);
             assertThat(seq.readBytes(byteBuffer)).isZero();
+            assertThat(byteBuffer.limit()).isEqualTo(10);
 
             // When we try to read bytes using a BufferedData, then we get nothing read
             final var bufferedData = BufferedData.allocate(10);
             assertThat(seq.readBytes(bufferedData)).isZero();
+            assertThat(bufferedData.limit()).isEqualTo(10);
+
+            // When we try to read bytes using a MemoryData, then we get nothing read
+            final var memoryData = MemoryData.allocate(10);
+            assertThat(seq.readBytes(memoryData)).isZero();
 
             // And after all of that, the position is unchanged
             assertThat(seq.position()).isEqualTo(pos);
@@ -248,10 +255,16 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes using a ByteBuffer, then we get nothing read
             final var byteBuffer = ByteBuffer.allocate(10);
             assertThat(seq.readBytes(byteBuffer)).isZero();
+            assertThat(byteBuffer.limit()).isEqualTo(10);
 
             // When we try to read bytes using a BufferedData, then we get nothing read
             final var bufferedData = BufferedData.allocate(10);
             assertThat(seq.readBytes(bufferedData)).isZero();
+            assertThat(bufferedData.limit()).isEqualTo(10);
+
+            // When we try to read bytes using a MemoryData, then we get nothing read
+            final var memoryData = MemoryData.allocate(10);
+            assertThat(seq.readBytes(memoryData)).isZero();
 
             // And after all of that, the position is unchanged
             assertThat(seq.position()).isEqualTo(pos);
@@ -272,10 +285,16 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             // When we try to read bytes using a ByteBuffer, then we get nothing read
             final var byteBuffer = ByteBuffer.allocate(10);
             assertThat(seq.readBytes(byteBuffer)).isZero();
+            assertThat(byteBuffer.limit()).isEqualTo(10);
 
             // When we try to read bytes using a BufferedData, then we get nothing read
             final var bufferedData = BufferedData.allocate(10);
             assertThat(seq.readBytes(bufferedData)).isZero();
+            assertThat(bufferedData.limit()).isEqualTo(10);
+
+            // When we try to read bytes using a MemoryData, then we get nothing read
+            final var memoryData = MemoryData.allocate(10);
+            assertThat(seq.readBytes(memoryData)).isZero();
 
             // And after all of that, the position is unchanged
             assertThat(seq.position()).isEqualTo(5);
@@ -444,6 +463,21 @@ public abstract class ReadableTestBase extends SequentialTestBase {
         }
 
         @Test
+        @DisplayName("Reading bytes into a dst MemoryData with offset where the dst is smaller than the sequence")
+        void readSmallerDstMemoryDataWithOffset() {
+            final var seq = sequence(TEST_BYTES);
+            for (int i = 0; i < 2; i++) {
+                final var dst = MemoryData.allocate(10);
+                dst.position(5);
+                final var pos = seq.position();
+                final var subset = Arrays.copyOfRange(TEST_BYTES, (int) pos, (int) pos + 5);
+                assertThat(seq.readBytes(dst)).isEqualTo(5);
+                assertThat(dst.getBytes(5, 5)).isEqualTo(Bytes.wrap(subset));
+                assertThat(seq.position()).isEqualTo(pos + 5);
+            }
+        }
+
+        @Test
         @DisplayName("Reading bytes into a dst byte array where the dst is the same length as the sequence")
         void readDstByteArray() {
             final var seq = sequence(TEST_BYTES);
@@ -582,6 +616,7 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             assertThat(seq.hasRemaining()).isFalse();
             assertThat(Arrays.copyOfRange(buffer.array(), 5, TEST_BYTES.length + 5))
                     .containsExactly(TEST_BYTES);
+            assertThat(buffer.limit()).isEqualTo(5 + TEST_BYTES.length + 1);
         }
 
         @Test
@@ -612,6 +647,42 @@ public abstract class ReadableTestBase extends SequentialTestBase {
             assertThat(seq.remaining()).isZero();
             assertThat(seq.hasRemaining()).isFalse();
             assertThat(buffer.slice(5, TEST_BYTES.length)).isEqualTo(BufferedData.wrap(TEST_BYTES));
+            assertThat(buffer.limit()).isEqualTo(5 + TEST_BYTES.length + 1);
+        }
+
+        @Test
+        @DisplayName("Reading bytes into a dst MemoryData with offset where the dst is larger than the sequence")
+        void readLargerDstMemoryDataWithOffset() {
+            // Given a sequence of bytes
+            final var seq = sequence(TEST_BYTES);
+            // When we read the bytes into a larger buffer with an offset
+            final var buffer = MemoryData.allocate(TEST_BYTES.length + 10);
+            buffer.position(5);
+            buffer.limit(5 + TEST_BYTES.length + 1);
+            assertThat(seq.readBytes(buffer)).isEqualTo(TEST_BYTES.length);
+            // Then the sequence is exhausted and the buffer is filled starting at index 5
+            assertThat(seq.remaining()).isZero();
+            assertThat(seq.hasRemaining()).isFalse();
+            assertThat(buffer.getBytes(5, TEST_BYTES.length)).isEqualTo(Bytes.wrap(TEST_BYTES));
+            assertThat(buffer.position()).isEqualTo(5 + TEST_BYTES.length);
+            assertThat(buffer.limit()).isEqualTo(5 + TEST_BYTES.length + 1);
+        }
+
+        @Test
+        @DisplayName("Reading bytes into a larger dst stops at the limit of the sequence")
+        void readUpToLimit() {
+            // Given a sequence of bytes with a limit
+            final var seq = sequence(TEST_BYTES);
+            seq.limit(5);
+            // When we read into a larger MemoryData, then only the bytes up to the limit are read
+            assertThat(seq.readBytes(MemoryData.allocate(TEST_BYTES.length))).isEqualTo(5);
+            assertThat(seq.position()).isEqualTo(5);
+            // And the same for a ByteBuffer, after we raise the limit
+            seq.limit(10);
+            final var byteBuffer = ByteBuffer.allocate(TEST_BYTES.length);
+            assertThat(seq.readBytes(byteBuffer)).isEqualTo(5);
+            assertThat(byteBuffer.position()).isEqualTo(5);
+            assertThat(seq.position()).isEqualTo(10);
         }
 
         @ParameterizedTest(name = "offset={0}, length={1}")
