@@ -605,8 +605,8 @@ public final class TestGenerator implements Generator {
                     // Test toBytes()
                     Bytes bytes = $modelClassName.PROTOBUF.toBytes(modelObj);
                     final var dataBuffer3 = getThreadLocalDataBuffer();
-                    bytes.toReadableSequentialData().readBytes(dataBuffer3);
-                    byte[] readBytes = new byte[(int)dataBuffer3.length()];
+                    final long bytesRead = bytes.toReadableSequentialData().readBytes(dataBuffer3);
+                    byte[] readBytes = new byte[(int) bytesRead];
                     dataBuffer3.getBytes(0, readBytes);
                     assertArrayEquals(bytes.toByteArray(), readBytes);
                 

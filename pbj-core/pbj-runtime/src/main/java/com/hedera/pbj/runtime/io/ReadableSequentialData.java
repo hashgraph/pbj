@@ -154,12 +154,13 @@ public interface ReadableSequentialData extends SequentialData {
     }
 
     /**
-     * Read bytes starting at current {@link #position()} into the destination {@link BufferedData}, up to
-     * {@link BufferedData#remaining()} number of bytes. If {@link BufferedData#remaining()} is larger than the
-     * remaining bytes in the sequence, only the remaining bytes are read. The total number of bytes actually read are
-     * returned. The bytes will be placed starting at index {@link BufferedData#position()} of the buffer. The buffer's
-     * position and the {@link #position()} of this sequence will both be incremented by the number of bytes read. If
-     * no bytes are available in the sequence, then 0 is returned.
+     * Read bytes starting at current {@link #position()} into the destination {@link WritableSequentialData}, such as a
+     * {@link BufferedData}, up to {@link WritableSequentialData#remaining()} number of bytes. If
+     * {@link WritableSequentialData#remaining()} is larger than the remaining bytes in the sequence, only the remaining
+     * bytes are read. The total number of bytes actually read are returned. The bytes will be placed starting at the
+     * destination's {@link WritableSequentialData#position()}. That position and the {@link #position()} of this
+     * sequence will both be incremented by the number of bytes read. The destination's limit does not change. If no
+     * bytes are available in the sequence, then 0 is returned.
      *
      * <p>The {@code dst} buffer may be partially written to at the time that any of the declared exceptions are thrown.
      *
@@ -167,14 +168,53 @@ public interface ReadableSequentialData extends SequentialData {
      * sequence, then a {@link BufferUnderflowException} will be thrown. The {@link #position()} will be
      * incremented by the number of bytes read prior to the exception.
      *
+     * @param dst The destination to write to
+     * @throws IllegalArgumentException If {@code dst} is this object. To move bytes inside one object, use a method that
+     *             takes an offset and a length.
+     * @throws UncheckedIOException If an I/O error occurs
+     * @return The number of bytes read actually read and placed into {@code dst}
+     */
+    default long readBytes(@NonNull final WritableSequentialData dst) throws UncheckedIOException {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
+
+        // Read up to maxLength bytes into the dst array. Note the check for `hasRemaining()` is done in the loop
+        // because, for streams, we cannot determine ahead of time the total number of available bytes, so we must
+        // continue to check as we process each byte. This is not efficient for buffers.
+        final var len = dst.remaining();
+        long bytesRead = 0;
+        for (long i = 0; i < len; i++) {
+            if (!hasRemaining()) return i;
+            final byte b;
+            try {
+                b = readByte();
+            } catch (EOFException e) {
+                return bytesRead;
+            }
+            // Outside of the try block: an EOFException from the destination doesn't mean that this sequence has ended
+            dst.writeByte(b);
+            bytesRead++;
+        }
+        return len;
+    }
+
+    /**
+     * The same as {@link #readBytes(WritableSequentialData)}. Java calls this version if the destination is declared as a
+     * {@link BufferedData}, so that a class can implement a faster copy for it.
+     *
+     * <p>The default implementation in this interface copies byte by byte. It does not call the other version, because a
+     * class may implement that one by calling this one.
+     *
      * @param dst The destination {@link BufferedData}
+     * @throws IllegalArgumentException If {@code dst} is this object. To move bytes inside one object, use a method that
+     *             takes an offset and a length.
      * @throws UncheckedIOException If an I/O error occurs
      * @return The number of bytes read actually read and placed into {@code dst}
      */
     default long readBytes(@NonNull final BufferedData dst) throws UncheckedIOException {
-        // Read up to maxLength bytes into the dst array. Note the check for `hasRemaining()` is done in the loop
-        // because, for streams, we cannot determine ahead of time the total number of available bytes, so we must
-        // continue to check as we process each byte. This is not efficient for buffers.
+        // Almost the same loop as in the other version. A shared one would make this copy slower in a program that also
+        // copies into other kinds of destinations.
         final var len = dst.remaining();
         long bytesRead = 0;
         for (int i = 0; i < len; i++) {

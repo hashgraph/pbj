@@ -21,6 +21,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
+import java.nio.ReadOnlyBufferException;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
 import java.security.KeyPair;
@@ -750,6 +751,23 @@ final class BytesTest {
         Bytes bytes = Bytes.wrap(arr);
         assertThrows(DataEncodingException.class, () -> bytes.getVarLong(0, false));
         assertThrows(DataEncodingException.class, () -> bytes.getVarInt(0, false));
+    }
+
+    @Test
+    void getBytesOfSubArrayToMemoryData() {
+        // Wrap the {2, 3, 4} sub-array
+        final var bytes = Bytes.wrap(new byte[] {1, 2, 3, 4, 5}, 1, 3);
+        final var dst = MemoryData.allocate(3);
+        assertEquals(3, bytes.getBytes(0, dst));
+        assertEquals(Bytes.wrap(new byte[] {2, 3, 4}), dst.getBytes(0, 3));
+    }
+
+    @Test
+    void failedReadLeavesLimitOfByteBuffer() {
+        final var seq = Bytes.wrap(new byte[] {1, 2, 3}).toReadableSequentialData();
+        final var dst = ByteBuffer.allocate(4).asReadOnlyBuffer();
+        assertThrows(ReadOnlyBufferException.class, () -> seq.readBytes(dst));
+        assertEquals(4, dst.limit());
     }
 
     @Nested

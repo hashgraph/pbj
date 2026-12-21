@@ -4,6 +4,7 @@ package com.hedera.pbj.runtime.io.buffer;
 import com.hedera.pbj.runtime.Utf8Tools;
 import com.hedera.pbj.runtime.io.DataEncodingException;
 import com.hedera.pbj.runtime.io.SequentialData;
+import com.hedera.pbj.runtime.io.WritableSequentialData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.IOException;
 import java.io.OutputStream;
@@ -168,10 +169,15 @@ public interface RandomAccessData {
     /// @param offset The offset in the current object to write at
     /// @param src The random access object to write
     /// @return The number of bytes written
+    /// @throws IllegalArgumentException if `src` is this object. To move bytes inside one object, use a method that
+    ///         takes an offset and a length
     /// @throws BufferOverflowException if the number of available bytes in the input
     ///         is greater than the remaining bytes after the offset in this object
     ///
     default long putBytes(final long offset, @NonNull final RandomAccessData src) {
+        if (src == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         return src.writeTo(this, offset);
     }
 
@@ -219,22 +225,61 @@ public interface RandomAccessData {
     }
 
     /**
-     * Get bytes starting at given {@code offset} into the destination {@link BufferedData}, up to
-     * {@link BufferedData#remaining()} number of bytes. If {@link BufferedData#remaining()} is larger than the
-     * number of bytes between {@code offset} and {@link #length()}, only the remaining bytes are read. The total
-     * number of bytes actually read are returned. The bytes will be placed starting at index
-     * {@link BufferedData#position()} of the destination buffer, and the destination's position moves by the number of
-     * bytes read. If the number of bytes between {@code offset} and {@link #length()} is 0, then 0 is returned.
+     * Get bytes starting at given {@code offset} into the destination {@link WritableSequentialData}, such as a
+     * {@link BufferedData}, up to {@link WritableSequentialData#remaining()} number of bytes. If
+     * {@link WritableSequentialData#remaining()} is larger than the number of bytes between {@code offset} and
+     * {@link #length()}, only the remaining bytes are read. The total number of bytes actually read are returned. The
+     * bytes will be placed starting at the destination's {@link WritableSequentialData#position()}, and that position
+     * will be incremented by the number of bytes read. The destination's limit does not change. If the number of bytes
+     * between {@code offset} and {@link #length()} is 0, then 0 is returned.
+     *
+     * <p>The default implementation calls {@link WritableSequentialData#writeBytes(RandomAccessData, long, long)} of the
+     * destination, which may call {@code writeTo} of this object. Neither of them may call this method back, or they
+     * call each other until the stack overflows.
+     *
+     * @param offset The offset into data to begin reading bytes
+     * @param dst The destination to write to
+     * @throws NullPointerException if {@code dst} is null
+     * @throws IndexOutOfBoundsException If the given {@code offset} is negative or greater than {@link #length()}
+     * @throws IllegalArgumentException If {@code dst} is this object. To move bytes inside one object, use a method that
+     *             takes an offset and a length.
+     * @return The number of bytes read actually read and placed into {@code dst}
+     */
+    default long getBytes(final long offset, @NonNull final WritableSequentialData dst) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
+
+        final long length = length();
+        final long len = Math.min(dst.remaining(), length - offset);
+        checkOffsetToRead(offset, length, len);
+        if (len == 0) {
+            return 0;
+        }
+        dst.writeBytes(this, offset, len);
+        return len;
+    }
+
+    /**
+     * The same as {@link #getBytes(long, WritableSequentialData)}. Java calls this version if the destination is declared
+     * as a {@link BufferedData}, so that a class can implement a faster copy for it.
+     *
+     * <p>The default implementation in this interface copies byte by byte. It calls neither the other version nor
+     * {@code writeTo}, so a class may call it from its own {@code writeTo}.
      *
      * @param offset The offset into data to begin reading bytes
      * @param dst The destination {@link BufferedData}
      * @throws NullPointerException if {@code dst} is null
-     * @throws IndexOutOfBoundsException If the given {@code offset} is negative or not less than {@link #length()}
+     * @throws IndexOutOfBoundsException If the given {@code offset} is negative or greater than {@link #length()}
+     * @throws IllegalArgumentException If {@code dst} is this object. To move bytes inside one object, use a method that
+     *             takes an offset and a length.
      * @return The number of bytes read actually read and placed into {@code dst}
      */
     default long getBytes(final long offset, @NonNull final BufferedData dst) {
         final long length = length();
-        checkOffset(offset, length);
+        if (offset != length) {
+            checkOffset(offset, length);
+        }
 
         long index = offset;
         while (dst.hasRemaining() && index < length) {
@@ -886,10 +931,15 @@ public interface RandomAccessData {
     /// @param dst a RandomAccessData object to write data to
     /// @param dstOffset an offset in the destination object to write data at
     /// @return the number of bytes written
+    /// @throws IllegalArgumentException if `dst` is this object. To move bytes inside one object, use a method that
+    ///         takes an offset and a length
     /// @throws BufferOverflowException if there is no room in the target object to
     ///         write all bytes from this object at the specified offset
     ///
     default long writeTo(@NonNull final RandomAccessData dst, final long dstOffset) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         return writeTo(dst, dstOffset, 0, length());
     }
 

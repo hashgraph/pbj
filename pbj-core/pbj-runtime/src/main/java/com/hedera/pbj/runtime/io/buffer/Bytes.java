@@ -699,9 +699,13 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
         return len;
     }
 
-    /** {@inheritDoc} */
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The destination object may receive a direct reference to the underlying byte array, and it MUST NOT modify it.
+     */
     @Override
-    public long getBytes(final long offset, @NonNull final BufferedData dst) {
+    public long getBytes(final long offset, @NonNull final WritableSequentialData dst) {
         final var len = Math.min(dst.remaining(), length() - offset);
         // Maybe this instance is empty and there is nothing to get
         if (len == 0) {
@@ -712,6 +716,16 @@ public final class Bytes implements RandomAccessData, Comparable<Bytes> {
         // and can do a system array copy instead of a loop.
         dst.writeBytes(buffer, Math.toIntExact(start + offset), Math.toIntExact(len));
         return len;
+    }
+
+    /**
+     * {@inheritDoc}
+     *
+     * <p>The destination object may receive a direct reference to the underlying byte array, and it MUST NOT modify it.
+     */
+    @Override
+    public long getBytes(final long offset, @NonNull final BufferedData dst) {
+        return getBytes(offset, (WritableSequentialData) dst);
     }
 
     /** {@inheritDoc} */

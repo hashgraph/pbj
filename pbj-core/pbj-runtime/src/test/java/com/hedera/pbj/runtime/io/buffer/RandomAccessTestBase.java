@@ -153,6 +153,35 @@ public abstract class RandomAccessTestBase extends ReadableTestBase {
     }
 
     @Test
+    void getBytesAppendsToMemoryData() {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        final var dst = MemoryData.allocate(8);
+        dst.writeByte((byte) 9);
+
+        assertThat(buf.getBytes(5, dst)).isEqualTo(3);
+        assertThat(dst.position()).isEqualTo(4);
+        assertThat(buf.getBytes(0, dst)).isEqualTo(4);
+        assertThat(dst.position()).isEqualTo(8);
+
+        final byte[] copied = new byte[8];
+        dst.getBytes(0, copied);
+        assertThat(copied).isEqualTo(new byte[] {9, 5, 6, 7, 0, 1, 2, 3});
+    }
+
+    @Test
+    void getBytesAtTheEndCopiesNothing() {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        assertThat(buf.getBytes(buf.length(), BufferedData.allocate(4))).isZero();
+        assertThat(buf.getBytes(buf.length(), MemoryData.allocate(4))).isZero();
+    }
+
+    @Test
+    void putBytesIntoItselfThrows() {
+        final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        assertThatThrownBy(() -> buf.putBytes(0, buf)).isInstanceOf(IllegalArgumentException.class);
+    }
+
+    @Test
     void getBytesWithBadOffsetLeavesDstPosition() {
         final var buf = randomAccessData(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
         final var byteBuffer = ByteBuffer.allocate(4).position(1);
@@ -163,6 +192,11 @@ public abstract class RandomAccessTestBase extends ReadableTestBase {
         bufferedData.skip(1);
         assertThatThrownBy(() -> buf.getBytes(-1, bufferedData)).isInstanceOf(IndexOutOfBoundsException.class);
         assertThat(bufferedData.position()).isEqualTo(1);
+
+        final var memoryData = MemoryData.allocate(4);
+        memoryData.skip(1);
+        assertThatThrownBy(() -> buf.getBytes(-1, memoryData)).isInstanceOf(IndexOutOfBoundsException.class);
+        assertThat(memoryData.position()).isEqualTo(1);
     }
 
     @Test

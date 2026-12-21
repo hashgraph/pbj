@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import com.hedera.pbj.runtime.io.ReadableSequentialData;
 import com.hedera.pbj.runtime.io.ReadableSequentialTestBase;
 import com.hedera.pbj.runtime.io.buffer.BufferedData;
+import com.hedera.pbj.runtime.io.buffer.MemoryData;
 import edu.umd.cs.findbugs.annotations.NonNull;
 import java.io.BufferedInputStream;
 import java.io.ByteArrayInputStream;
@@ -69,14 +70,13 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
             }
 
             @Override
-            public int readNBytes(byte[] b, int off, int len) throws IOException {
-                switch (pos) {
-                    case 0:
-                        b[off] = (byte) read();
-                        return 1;
-                    default:
-                        return super.readNBytes(b, off, len);
+            public int read(byte[] b, int off, int len) throws IOException {
+                final int value = read();
+                if (value == -1) {
+                    return -1;
                 }
+                b[off] = (byte) value;
+                return 1;
             }
         });
     }
@@ -99,6 +99,16 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
         assertThat(stream.readBytes(bb)).isEqualTo(1);
         assertThat(bb.array()[0]).isEqualTo((byte) 7);
         assertThat(stream.readBytes(bb)).isEqualTo(0);
+    }
+
+    @Test
+    @DisplayName("Stream with just one byte is not read again after EOF")
+    void oneByteSequenceToMemoryData() {
+        final var stream = oneByteSequence();
+        final var dst = MemoryData.allocate(4);
+        assertThat(stream.readBytes(dst)).isEqualTo(1);
+        assertThat(dst.getByte(0)).isEqualTo((byte) 7);
+        assertThat(stream.hasRemaining()).isFalse();
     }
 
     @Test
@@ -317,6 +327,17 @@ final class ReadableStreamingDataTest extends ReadableSequentialTestBase {
             assertThat(stream.hasRemaining()).isTrue();
             assertThat(stream.limit()).isEqualTo(Long.MAX_VALUE);
         }
+    }
+
+    @Test
+    void incompleteStreamToMemoryData() {
+        final var inputStream = new ByteArrayInputStream(new byte[] {(byte) 128, (byte) 129, (byte) 130, (byte) 131});
+
+        final var stream = new TestReadeableSequentialData(new ReadableStreamingData(inputStream));
+        stream.limit(8);
+        MemoryData buffer = MemoryData.allocate(8);
+
+        assertEquals(4, stream.readBytes(buffer), "Unexpected number of bytes read");
     }
 
     @Test

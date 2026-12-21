@@ -261,6 +261,20 @@ public final class MemoryData
     }
 
     @Override
+    public long readBytes(@NonNull final WritableSequentialData dst) throws UncheckedIOException {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
+        final var length = Math.min(dst.remaining(), remaining());
+        if (length == 0) {
+            return 0;
+        }
+        dst.writeBytes(this, position, length);
+        position += length;
+        return length;
+    }
+
+    @Override
     public long readBytes(@NonNull final BufferedData dst) throws UncheckedIOException {
         final var length = Math.min(dst.remaining(), remaining());
         if (length == 0) {
@@ -411,6 +425,9 @@ public final class MemoryData
 
     @Override
     public void writeBytes(@NonNull final RandomAccessData src) throws BufferOverflowException {
+        if (src == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         if (remaining() < src.length()) {
             throw new BufferOverflowException();
         }
@@ -660,7 +677,7 @@ public final class MemoryData
     public long writeTo(@NonNull OutputStream outStream) {
         try {
             final WritableByteChannel channel = Channels.newChannel(outStream);
-            return channel.write(segment.asByteBuffer().limit(Math.toIntExact(limit)));
+            return BufferedData.writeAll(channel, segment.asByteBuffer().limit(Math.toIntExact(limit)));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
@@ -671,7 +688,8 @@ public final class MemoryData
         validateCanRead(offset, length);
         try {
             final WritableByteChannel channel = Channels.newChannel(outStream);
-            return channel.write(
+            return BufferedData.writeAll(
+                    channel,
                     segment.asByteBuffer().position(Math.toIntExact(offset)).limit(Math.toIntExact(offset + length)));
         } catch (IOException e) {
             throw new UncheckedIOException(e);
@@ -693,6 +711,9 @@ public final class MemoryData
 
     @Override
     public long writeTo(@NonNull final RandomAccessData dst, final long dstOffset) {
+        if (dst == this) {
+            throw new IllegalArgumentException("Cannot copy an object into itself without a range");
+        }
         return dst.putBytes(dstOffset, segment.asByteBuffer().limit(Math.toIntExact(limit)));
     }
 

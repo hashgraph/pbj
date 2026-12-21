@@ -7,6 +7,9 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.fail;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
 
 import com.hedera.pbj.runtime.ProtoWriterTools;
 import com.hedera.pbj.runtime.io.ReadableSequentialData;
@@ -15,8 +18,13 @@ import com.hedera.pbj.runtime.io.ReadableTestBase;
 import com.hedera.pbj.runtime.io.WritableSequentialData;
 import com.hedera.pbj.runtime.io.WritableTestBase;
 import edu.umd.cs.findbugs.annotations.NonNull;
+import java.io.ByteArrayOutputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.BufferOverflowException;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Nested;
@@ -447,6 +455,53 @@ abstract class BufferedDataTestBase<
         buf.getBytes(1, dst);
         assertThat(buf.position()).isEqualTo(0);
         assertThat(dst.position()).isEqualTo(4);
+    }
+
+    @Test
+    @DisplayName("Copying a buffer into itself without a range throws")
+    void copyIntoItselfThrows() {
+        final var buf = wrap(new byte[] {0, 1, 2, 3, 4, 5, 6, 7});
+        buf.skip(1);
+        assertThrows(IllegalArgumentException.class, () -> buf.readBytes(buf));
+        assertThrows(IllegalArgumentException.class, () -> buf.getBytes(0, buf));
+        assertThrows(IllegalArgumentException.class, () -> buf.writeBytes(buf));
+        assertThrows(IllegalArgumentException.class, () -> buf.putBytes(0, buf));
+        assertThrows(IllegalArgumentException.class, () -> buf.writeTo(buf, 0));
+        if (buf instanceof BufferedData data) {
+            // The version that takes a BufferedData
+            assertThrows(IllegalArgumentException.class, () -> data.getBytes(0, data));
+        }
+        assertThat(buf.position()).isEqualTo(1);
+    }
+
+    @Test
+    @DisplayName("writeTo(OutputStream) writes every byte, even if a file takes only one at a time")
+    void writeToFileInParts() throws IOException {
+        // Given a file that takes one byte per write, as it may do when the disk is almost full
+        final var out = new ByteArrayOutputStream();
+        final var channel = mock(FileChannel.class);
+        when(channel.write(any(ByteBuffer.class))).thenAnswer(call -> {
+            out.write(call.<ByteBuffer>getArgument(0).get());
+            return 1;
+        });
+        final var file = mock(FileOutputStream.class);
+        when(file.getChannel()).thenReturn(channel);
+        // When we write all bytes, and then a range of them, then the file gets every byte
+        final var buf = wrap(new byte[] {1, 2, 3});
+        assertThat(buf.writeTo(file)).isEqualTo(3);
+        assertThat(buf.writeTo(file, 1, 2)).isEqualTo(2);
+        assertThat(out.toByteArray()).containsExactly(1, 2, 3, 2, 3);
+    }
+
+    @Test
+    @DisplayName("writeTo(OutputStream) throws if the file takes no more bytes")
+    void writeToFullFile() throws IOException {
+        final var channel = mock(FileChannel.class);
+        when(channel.write(any(ByteBuffer.class))).thenReturn(0).thenThrow(new AssertionError("Must not try again"));
+        final var file = mock(FileOutputStream.class);
+        when(file.getChannel()).thenReturn(channel);
+        assertThrows(
+                UncheckedIOException.class, () -> wrap(new byte[] {1, 2, 3}).writeTo(file));
     }
 
     @Nested
